@@ -1,18 +1,20 @@
 //! Audio playback: a thin wrapper around rodio 0.23's device sink and player.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 pub struct AudioEngine {
     stream: Option<MixerDeviceSink>,
-    player: Option<Player>,
+    player: Option<Arc<Player>>,
     volume: f32,
     last: Option<(std::path::PathBuf, f64)>,
     /// True when the current track is a network stream, which cannot be
     /// replayed from disk and has to be re-opened instead.
     streaming: bool,
+    stream_error: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     pub duration: f64,
 }
 
@@ -24,6 +26,7 @@ impl AudioEngine {
             volume,
             last: None,
             streaming: false,
+            stream_error: None,
             duration: 0.0,
         }
     }
@@ -47,7 +50,7 @@ impl AudioEngine {
     pub fn load_at(&mut self, path: &Path, duration: f64, start: f64, play: bool) -> Result<()> {
         self.ensure_stream()?;
         let stream = self.stream.as_ref().expect("stream just ensured");
-        let player = Player::connect_new(stream.mixer());
+        let player = Arc::new(Player::connect_new(stream.mixer()));
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let source = Decoder::try_from(file).context("decode audio (expected AAC/M4A)")?;
         // The container knows its own length; this keeps a cached song's
@@ -59,7 +62,7 @@ impl AudioEngine {
         player.set_volume(self.volume);
         player.append(source);
         if start > 0.5 {
-            let _ = player.try_seek(std::time::Duration::from_secs_f64(start.max(0.0)));
+            seek_player(&player, start)?;
         }
         if !play {
             player.pause();
@@ -68,18 +71,26 @@ impl AudioEngine {
         self.duration = duration.max(decoded).max(0.0);
         self.last = Some((path.to_path_buf(), self.duration));
         self.streaming = false;
+        self.stream_error = None;
         Ok(())
     }
 
     /// Start playback from an already-built source: a decoded file, or a
     /// network stream that keeps buffering while the song plays.
-    pub fn load_source<S>(&mut self, source: S, duration: f64, start: f64, play: bool) -> Result<()>
+    pub fn load_source<S>(
+        &mut self,
+        source: S,
+        duration: f64,
+        start: f64,
+        play: bool,
+        stream_error: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    ) -> Result<()>
     where
         S: Source<Item = f32> + Send + 'static,
     {
         self.ensure_stream()?;
         let sink = self.stream.as_ref().expect("stream just ensured");
-        let player = Player::connect_new(sink.mixer());
+        let player = Arc::new(Player::connect_new(sink.mixer()));
         let decoded = source
             .total_duration()
             .map(|d| d.as_secs_f64())
@@ -87,7 +98,7 @@ impl AudioEngine {
         player.set_volume(self.volume);
         player.append(source);
         if start > 0.5 {
-            let _ = player.try_seek(std::time::Duration::from_secs_f64(start.max(0.0)));
+            seek_player(&player, start)?;
         }
         if !play {
             player.pause();
@@ -96,6 +107,7 @@ impl AudioEngine {
         self.duration = duration.max(decoded).max(0.0);
         self.last = None;
         self.streaming = true;
+        self.stream_error = stream_error;
         Ok(())
     }
 
@@ -139,10 +151,16 @@ impl AudioEngine {
             .unwrap_or(0.0)
     }
 
-    pub fn seek(&mut self, secs: f64) {
-        if let Some(p) = &self.player {
-            let _ = p.try_seek(std::time::Duration::from_secs_f64(secs.max(0.0)));
-        }
+    pub fn seek(&mut self, secs: f64) -> Result<()> {
+        let Some(p) = &self.player else {
+            return Ok(());
+        };
+        seek_player(p, secs)
+    }
+
+    /// Clone of the player handle for performing seeks off the UI thread.
+    pub fn player_handle(&self) -> Option<Arc<Player>> {
+        self.player.clone()
     }
 
     pub fn set_volume(&mut self, v: f32) {
@@ -158,6 +176,7 @@ impl AudioEngine {
         }
         self.player = None;
         self.duration = 0.0;
+        self.stream_error = None;
     }
 
     /// True once the queued source has finished playing.
@@ -167,4 +186,15 @@ impl AudioEngine {
             .map(|p| p.empty() && !p.is_paused())
             .unwrap_or(false)
     }
+
+    /// A network stream error, if the current streaming source failed.
+    pub fn stream_error(&self) -> Option<String> {
+        self.stream_error.as_ref().and_then(|f| f())
+    }
+}
+
+pub fn seek_player(player: &Player, secs: f64) -> Result<()> {
+    player
+        .try_seek(std::time::Duration::from_secs_f64(secs.max(0.0)))
+        .map_err(|e| anyhow!("seek failed: {e:?}"))
 }

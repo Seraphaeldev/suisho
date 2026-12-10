@@ -102,7 +102,10 @@ struct ReadyTrack {
 /// plays.
 enum TrackSource {
     File(PathBuf),
-    Stream(Box<dyn rodio::Source<Item = f32> + Send>),
+    Stream {
+        source: Box<dyn rodio::Source<Item = f32> + Send>,
+        error: net::StreamErrorHandle,
+    },
 }
 
 enum Msg {
@@ -131,6 +134,10 @@ enum Msg {
         id: String,
         bytes: Option<Vec<u8>>,
     },
+    SeekDone {
+        position: f64,
+    },
+    SeekError(String),
 }
 
 
@@ -212,6 +219,12 @@ pub struct SuishoApp {
     /// A restored position that rodio has not reported yet because the sink is
     /// paused. Displayed (and persisted) until playback actually reaches it.
     seek_hint: f64,
+    /// A seek dispatched to the audio worker; the displayed position follows
+    /// `seek_hint` until the worker reports success or failure.
+    seek_pending: bool,
+    /// The track id whose natural end already triggered a failed auto-advance,
+    /// so we don't retry the same transition on every frame.
+    auto_advance_blocked_id: Option<String>,
 
     lyrics_offset: f32,
     lyrics_manual_until: f64,
@@ -290,6 +303,8 @@ impl SuishoApp {
             restore_pending,
             last_persist: -100.0,
             seek_hint: 0.0,
+            seek_pending: false,
+            auto_advance_blocked_id: None,
             lyrics_offset: 3.0,
             lyrics_manual_until: 0.0,
         }
@@ -349,59 +364,63 @@ impl SuishoApp {
                         source,
                         resume,
                     } = *rt;
-                    // Remember the outgoing track so Previous can return to it.
-                    if let Some(prev) = &self.track {
-                        if prev.id != id {
-                            let saved = prev.saved();
-                            self.history.push(saved);
-                            if self.history.len() > HISTORY_LIMIT {
-                                self.history.remove(0);
-                            }
-                        }
-                    }
-
-                    self.seek_hint = resume.map(|(position, _)| position).unwrap_or(0.0);
-                    self.track = Some(Track {
-                        id,
-                        title,
-                        artist,
-                        album,
-                        duration,
-                    });
-                    // Artwork and lyrics arrive separately; never show the
-                    // previous track's cover or words in the meantime.
-                    self.art_tex = None;
-                    self.backdrop_tex = None;
-                    self.lyrics = Lyrics::default();
-                    self.lyrics_pending = true;
-                    self.lyrics_offset = 3.0;
-                    self.lyrics_manual_until = 0.0;
-                    self.loading_status.clear();
                     let (start, should_play) = resume.unwrap_or((0.0, true));
                     let loaded = match source {
                         TrackSource::File(path) => {
                             self.audio.load_at(&path, duration, start, should_play)
                         }
-                        TrackSource::Stream(source) => {
-                            self.audio.load_source(source, duration, start, should_play)
+                        TrackSource::Stream { source, error } => {
+                            let err = std::sync::Arc::new(move || error.error());
+                            self.audio
+                                .load_source(source, duration, start, should_play, Some(err))
                         }
                     };
                     match loaded {
                         Ok(()) => {
+                            // Commit the new track only after audio is actually ready.
+                            if let Some(prev) = &self.track {
+                                if prev.id != id {
+                                    let saved = prev.saved();
+                                    self.history.push(saved);
+                                    if self.history.len() > HISTORY_LIMIT {
+                                        self.history.remove(0);
+                                    }
+                                }
+                            }
+                            self.seek_hint = if start > 0.5 { start } else { 0.0 };
+                            self.seek_pending = false;
+                            self.auto_advance_blocked_id = None;
+                            self.track = Some(Track {
+                                id: id.clone(),
+                                title,
+                                artist,
+                                album,
+                                duration,
+                            });
+                            // Artwork and lyrics arrive separately; never show the
+                            // previous track's cover or words in the meantime.
+                            self.art_tex = None;
+                            self.backdrop_tex = None;
+                            self.lyrics = Lyrics::default();
+                            self.lyrics_pending = true;
+                            self.lyrics_offset = 3.0;
+                            self.lyrics_manual_until = 0.0;
+                            self.loading_status.clear();
+                            self.loading = None;
                             debug(format_args!(
-                                "{}: playing from {start:.1}s (stream={})",
-                                self.track.as_ref().map(|t| t.id.as_str()).unwrap_or("?"),
+                                "{id}: playing from {start:.1}s (stream={})",
                                 self.audio.is_streaming()
                             ));
-                            self.loading = None
+                            self.save_last();
+                            self.view = View::Player;
                         }
                         Err(e) => {
                             self.loading = None;
+                            self.loading_status.clear();
+                            // Keep the current track intact if one was playing.
                             self.toast(format!("Audio error: {e}"), now);
                         }
                     }
-                    self.save_last();
-                    self.view = View::Player;
                 }
                 Msg::Art { id, bytes } => {
                     if self.track.as_ref().map(|t| t.id.as_str()) == Some(id.as_str()) {
@@ -421,6 +440,17 @@ impl SuishoApp {
                     self.loading = None;
                     self.loading_status.clear();
                     self.toast(e, now);
+                }
+                Msg::SeekDone { position } => {
+                    self.seek_pending = false;
+                    self.seek_hint = position;
+                    self.save_last();
+                }
+                Msg::SeekError(e) => {
+                    self.seek_pending = false;
+                    // Keep the real playback position; don't persist the failed target.
+                    self.seek_hint = 0.0;
+                    self.toast(format!("Seek failed: {e}"), now);
                 }
                 Msg::Progress {
                     id,
@@ -541,6 +571,7 @@ impl SuishoApp {
         if self.loading.is_some() {
             return;
         }
+        self.auto_advance_blocked_id = None;
         self.loading = Some(id.clone());
         self.loading_status = "Resolving audio…".to_owned();
         let label = known
@@ -603,11 +634,19 @@ impl SuishoApp {
                 // A song that was downloaded before starts instantly, even
                 // offline, so keep that fast path.
                 if let Some((path, len)) = net::cached_audio(&cache, &dl_id) {
-                    report(len, len, "cached");
-                    return Ok((TrackSource::File(path), duration_hint));
+                    let decodable = std::fs::File::open(&path)
+                        .ok()
+                        .and_then(|f| rodio::Decoder::try_from(f).ok())
+                        .is_some();
+                    if decodable {
+                        report(len, len, "cached");
+                        return Ok((TrackSource::File(path), duration_hint));
+                    }
+                    let _ = std::fs::remove_file(&path);
                 }
                 let (http, duration) =
                     net::open_stream(&dl_id, duration_hint, |stage| report(0, 0, stage))?;
+                let stream_error = http.error_handle();
                 let total = http.byte_len();
                 let decoder = rodio::Decoder::builder()
                     .with_data(http)
@@ -620,7 +659,10 @@ impl SuishoApp {
                     .map(|d| d.as_secs_f64())
                     .unwrap_or(0.0);
                 Ok((
-                    TrackSource::Stream(Box::new(decoder)),
+                    TrackSource::Stream {
+                        source: Box::new(decoder),
+                        error: stream_error,
+                    },
                     duration.max(decoded),
                 ))
             };
@@ -670,7 +712,7 @@ impl SuishoApp {
                 Ok(track) => {
                     let kind = match &track.source {
                         TrackSource::File(_) => "file",
-                        TrackSource::Stream(_) => "stream",
+                        TrackSource::Stream { .. } => "stream",
                     };
                     debug(format_args!(
                         "{}: audio ready as {kind} in {:?}",
@@ -743,14 +785,11 @@ impl SuishoApp {
         }
     }
 
-    fn previous_track(&mut self, ctx: &egui::Context, now: f64) {
+    fn previous_track(&mut self, ctx: &egui::Context, _now: f64) {
         if let Some(prev) = self.history.pop() {
             self.play_saved(prev, None, ctx);
         } else if self.audio.is_loaded() {
-            self.audio.seek(0.0);
-            self.seek_hint = 0.0;
-            self.save_last();
-            let _ = now;
+            self.seek_to(0.0, ctx);
         }
     }
 
@@ -785,6 +824,29 @@ impl SuishoApp {
         self.key_input.clear();
         self.settings_open = true;
         self.settings_just_opened = true;
+    }
+
+    fn seek_to(&mut self, target: f64, ctx: &egui::Context) {
+        if !self.audio.is_loaded() {
+            return;
+        }
+        let Some(player) = self.audio.player_handle() else {
+            return;
+        };
+        // Show the requested position immediately; it will be corrected on error.
+        self.seek_hint = target.max(0.0);
+        self.seek_pending = true;
+        self.lyrics_manual_until = 0.0;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let msg = match crate::audio::seek_player(&player, target) {
+                Ok(()) => Msg::SeekDone { position: target.max(0.0) },
+                Err(e) => Msg::SeekError(format!("{e:#}")),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
     }
 
     fn position(&self) -> f64 {
@@ -1126,6 +1188,7 @@ impl SuishoApp {
     }
 
     fn progress(&mut self, ui: &mut Ui, c: Canvas) {
+        let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         let duration = self.duration();
         let pos = self.position().clamp(0.0, duration.max(0.0));
@@ -1172,27 +1235,29 @@ impl SuishoApp {
             });
             if step != 0.0 && duration > 0.0 && self.audio.is_loaded() {
                 let target = (pos + step).clamp(0.0, duration);
-                self.audio.seek(target);
-                self.seek_hint = target;
-                self.lyrics_manual_until = 0.0;
-                self.save_last();
+                self.seek_to(target, &ctx);
             }
         }
         if let Some(pointer) = resp.interact_pointer_pos() {
-            if resp.clicked() || resp.dragged() {
+            if resp.dragged() {
                 let r = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
                 if self.audio.is_loaded() {
                     let target = r as f64 * duration;
-                    self.audio.seek(target);
-                    // While paused rodio keeps reporting the old position, so
-                    // remember where the user dropped the handle.
+                    // Preview only; actual seek happens on release.
                     self.seek_hint = target;
                     self.lyrics_manual_until = 0.0;
                 }
+            } else if resp.clicked() && !resp.dragged() {
+                let r = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+                if self.audio.is_loaded() {
+                    let target = r as f64 * duration;
+                    self.seek_to(target, &ctx);
+                }
             }
         }
-        if resp.drag_stopped() || resp.clicked() {
-            self.save_last();
+        if resp.drag_stopped() && self.audio.is_loaded() && duration > 0.0 {
+            let target = self.seek_hint.clamp(0.0, duration);
+            self.seek_to(target, &ctx);
         }
 
         p.text(
@@ -2716,7 +2781,16 @@ impl eframe::App for SuishoApp {
 
         // Auto-advance when a track ends.
         if self.track.is_some() && self.audio.is_loaded() && self.audio.finished() {
-            if self.repeat {
+            let finished_id = self.track.as_ref().map(|t| t.id.clone());
+            if let Some(err) = self.audio.stream_error() {
+                // A network failure mid-stream can look like EOF to the decoder.
+                // Surface it instead of silently skipping the rest of the track.
+                if self.auto_advance_blocked_id.as_ref() != finished_id.as_ref() {
+                    self.auto_advance_blocked_id = finished_id;
+                    self.audio.stop();
+                    self.toast(format!("Playback interrupted: {err}"), now);
+                }
+            } else if self.repeat {
                 // A stream has no file to replay; re-open it. Cached files are
                 // replayed in place.
                 if self.audio.is_streaming() {
@@ -2726,7 +2800,14 @@ impl eframe::App for SuishoApp {
                 } else if let Err(e) = self.audio.replay() {
                     self.toast(format!("Audio error: {e}"), now);
                 }
+            } else if self.auto_advance_blocked_id.as_ref() == finished_id.as_ref() {
+                // A previous automatic transition for this track already failed;
+                // don't retry it on every frame.
             } else if let Some(v) = self.next_video() {
+                let from = finished_id.clone();
+                // Mark as handled before attempting; if resolution fails, PlayError
+                // must not trigger an endless retry loop.
+                self.auto_advance_blocked_id = from;
                 self.start_play(v, &ctx);
             } else {
                 self.audio.stop();

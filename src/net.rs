@@ -69,13 +69,29 @@ fn agent() -> ureq::Agent {
     builder.build().into()
 }
 
+fn redact_sensitive(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(i) = rest.find("key=") {
+        out.push_str(&rest[..i]);
+        out.push_str("key=REDACTED");
+        rest = &rest[i + 4..];
+        let cut = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | '>'))
+            .unwrap_or(rest.len());
+        rest = &rest[cut..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn get_text(url: &str) -> Result<String> {
     let mut res = agent()
         .get(url)
         .header("User-Agent", UA)
         .header("Accept", "application/json")
         .call()
-        .with_context(|| format!("request {url}"))?;
+        .map_err(|e| anyhow!("network request failed: {}", redact_sensitive(&e.to_string())))?;
     let status = res.status().as_u16();
     let body = res
         .body_mut()
@@ -90,7 +106,7 @@ fn get_text(url: &str) -> Result<String> {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| body.chars().take(240).collect());
-        bail!("HTTP {status} — {brief}");
+        bail!("HTTP {status} — {}", redact_sensitive(&brief));
     }
     Ok(body)
 }
@@ -100,11 +116,11 @@ fn get_bytes(url: &str) -> Result<Vec<u8>> {
         .get(url)
         .header("User-Agent", UA)
         .call()
-        .with_context(|| format!("request {url}"))?;
+        .map_err(|e| anyhow!("network request failed: {}", redact_sensitive(&e.to_string())))?;
     let status = res.status().as_u16();
     let bytes = res.body_mut().read_to_vec().context("read response body")?;
     if !(200..300).contains(&status) {
-        bail!("HTTP {status} for {url}");
+        bail!("HTTP {status}");
     }
     Ok(bytes)
 }
@@ -307,30 +323,17 @@ fn debug(args: std::fmt::Arguments<'_>) {
 }
 
 fn resolve_audio_url(id: &str, stage: &mut dyn FnMut(&str)) -> Result<(String, f64)> {
+    // Default to anonymous playback. Browser cookies are only used when the user
+    // explicitly opts in via SUISHO_YTDLP_COOKIES_BROWSER.
+    let explicit_browser = std::env::var("SUISHO_YTDLP_COOKIES_BROWSER")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let preferred = COOKIE_BROWSER.lock().ok().and_then(|guard| guard.clone());
-    let browsers = browser_candidates(preferred.as_deref());
-
-    // Fast path: one signed-in request, no JS challenge. If the browser is
-    // installed but not logged in this fails in a couple of seconds and the
-    // proven anonymous/classic paths below still run.
-    if let Some(browser) = browsers.first() {
-        stage("signin");
-        let started = std::time::Instant::now();
-        match resolve_audio_url_with(id, Some(browser), Some(FAST_CLIENT)) {
-            Ok(v) => {
-                note_cookie_browser(browser);
-                debug(format_args!(
-                    "{id}: fast resolve via {browser} in {:?}",
-                    started.elapsed()
-                ));
-                return Ok(v);
-            }
-            Err(e) => debug(format_args!(
-                "{id}: fast resolve via {browser} failed in {:?}: {e:#}",
-                started.elapsed()
-            )),
-        }
-    }
+    let browsers = explicit_browser
+        .as_ref()
+        .map(|b| vec![b.clone()])
+        .unwrap_or_else(|| browser_candidates(preferred.as_deref()).into_iter().take(0).collect());
 
     let started = std::time::Instant::now();
     match resolve_audio_url_with(id, None, None) {
@@ -342,19 +345,38 @@ fn resolve_audio_url(id: &str, stage: &mut dyn FnMut(&str)) -> Result<(String, f
             Ok(v)
         }
         Err(anonymous) => {
-            for browser in &browsers {
+            if let Some(browser) = explicit_browser.as_deref() {
                 stage("signin");
-                if let Ok(v) = resolve_audio_url_with(id, Some(browser), None) {
-                    note_cookie_browser(browser);
-                    debug(format_args!(
-                        "{id}: classic resolve via {browser} in {:?}",
+                let started = std::time::Instant::now();
+                match resolve_audio_url_with(id, Some(browser), Some(FAST_CLIENT)) {
+                    Ok(v) => {
+                        note_cookie_browser(browser);
+                        debug(format_args!(
+                            "{id}: fast resolve via {browser} in {:?}",
+                            started.elapsed()
+                        ));
+                        return Ok(v);
+                    }
+                    Err(e) => debug(format_args!(
+                        "{id}: fast resolve via {browser} failed in {:?}: {e:#}",
                         started.elapsed()
-                    ));
-                    return Ok(v);
+                    )),
+                }
+                for browser in browser_candidates(Some(browser)) {
+                    stage("signin");
+                    if let Ok(v) = resolve_audio_url_with(id, Some(&browser), None) {
+                        note_cookie_browser(&browser);
+                        debug(format_args!(
+                            "{id}: classic resolve via {browser} in {:?}",
+                            started.elapsed()
+                        ));
+                        return Ok(v);
+                    }
                 }
             }
+            let _ = browsers;
             Err(anonymous).context(
-                "YouTube refused the download. Sign in to YouTube in Firefox or Chrome once, then try again.",
+                "YouTube refused the download. If you want Suisho to use a browser session, restart it with SUISHO_YTDLP_COOKIES_BROWSER=firefox (or chrome/brave/chromium) after signing in to YouTube in that browser.",
             )
         }
     }
@@ -581,6 +603,20 @@ fn resolve_audio_url_with(
     Ok((direct, duration))
 }
 
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let value = value.trim();
+    let value = value.strip_prefix("bytes ")?;
+    let (range, total) = value.split_once('/')?;
+    let total = total.trim().parse::<u64>().ok()?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
+    if end < start || total == 0 || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
 /// Download `url` to `out`, reporting (downloaded_bytes, total_bytes).
 fn download_url_to_file<F>(url: &str, out: &Path, mut progress: F) -> Result<()>
 where
@@ -597,15 +633,32 @@ where
         .call()
         .with_context(|| "download audio stream")?;
     let status = res.status().as_u16();
-    if !(200..300).contains(&status) {
-        bail!("audio download failed (HTTP {status})");
-    }
-    let total = res
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
+    let (expected_total, expected_len): (u64, Option<u64>) = match status {
+        200 => {
+            let total = res
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            (total, (total > 0).then_some(total))
+        }
+        206 => {
+            let cr = res
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .ok_or_else(|| anyhow!("audio download returned an invalid Content-Range"))?;
+            let (start, end, total) = cr;
+            if start != 0 || end + 1 != total {
+                bail!("audio download returned a partial range; refusing to publish incomplete file");
+            }
+            (total, Some(total))
+        }
+        _ => bail!("audio download failed (HTTP {status})"),
+    };
+
     let tmp = out.with_extension("m4a.part");
     let mut file = fs::File::create(&tmp).context("create audio file")?;
     let mut reader = res.body_mut().as_reader();
@@ -616,12 +669,24 @@ where
         if n == 0 {
             break;
         }
+        if let Some(limit) = expected_len {
+            if downloaded + n as u64 > limit {
+                let _ = fs::remove_file(&tmp);
+                bail!("audio download exceeded expected size");
+            }
+        }
         std::io::Write::write_all(&mut file, &buf[..n]).context("write audio file")?;
         downloaded += n as u64;
-        progress(downloaded, total);
+        progress(downloaded, expected_total);
     }
     std::io::Write::flush(&mut file).ok();
     drop(file);
+    if let Some(limit) = expected_len {
+        if downloaded != limit {
+            let _ = fs::remove_file(&tmp);
+            bail!("audio download incomplete ({downloaded}/{limit} bytes)");
+        }
+    }
     fs::rename(&tmp, out).context("finalize audio file")?;
     Ok(())
 }
@@ -898,12 +963,27 @@ fn prefetch_moofs(state: std::sync::Arc<StreamState>, starts: Vec<u64>, sizes: V
                     .header("Range", format!("bytes={start}-{}", start + len - 1))
                     .call();
                 let Ok(res) = res else { continue };
-                if !(200..300).contains(&res.status().as_u16()) {
+                if res.status().as_u16() != 206 {
                     continue;
                 }
-                let mut data = Vec::with_capacity(len as usize);
-                let mut body = res.into_body().into_reader();
-                if body.read_to_end(&mut data).is_err() || data.is_empty() {
+                let cr = res
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range);
+                let Some((cr_start, cr_end, _total)) = cr else {
+                    continue;
+                };
+                let expected_end = start + len - 1;
+                if cr_start != start || cr_end < start || cr_end > expected_end {
+                    continue;
+                }
+                let expected_len = (cr_end - cr_start + 1) as usize;
+                let mut data = Vec::with_capacity(expected_len);
+                let mut body = res.into_body().into_reader().take(expected_len as u64);
+                if std::io::Read::read_to_end(&mut body, &mut data).is_err()
+                    || data.len() != expected_len
+                {
                     continue;
                 }
                 state.add_sparse(start, data);
@@ -921,6 +1001,16 @@ fn prefetch_moofs(state: std::sync::Arc<StreamState>, starts: Vec<u64>, sizes: V
     ));
 }
 
+/// Shared handle for observing stream failures from the UI/player side.
+#[derive(Clone)]
+pub struct StreamErrorHandle(std::sync::Arc<StreamState>);
+
+impl StreamErrorHandle {
+    pub fn error(&self) -> Option<String> {
+        self.0.buf.lock().ok().and_then(|b| b.error.clone())
+    }
+}
+
 /// A seekable `Read` over a YouTube CDN URL. A background thread fills an
 /// in-memory window with `Range` requests, so playback starts after the first
 /// chunk instead of waiting for a whole file download.
@@ -928,6 +1018,12 @@ pub struct HttpStream {
     state: std::sync::Arc<StreamState>,
     pos: u64,
     total: u64,
+}
+
+impl HttpStream {
+    pub fn error_handle(&self) -> StreamErrorHandle {
+        StreamErrorHandle(std::sync::Arc::clone(&self.state))
+    }
 }
 
 fn stream_agent() -> ureq::Agent {
@@ -1065,6 +1161,25 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                             let skip = (drop_to - b.base) as usize;
                             b.bytes.drain(..skip);
                             b.base = drop_to;
+                        } else {
+                            // Reader hasn't consumed enough to evict; wait for progress.
+                            while b.bytes.len() as u64 > MAX_BUFFER {
+                                if state.stop.load(Ordering::SeqCst)
+                                    || state.seek_to.load(Ordering::SeqCst) != u64::MAX
+                                {
+                                    break;
+                                }
+                                b = state.cv.wait_timeout(b, Duration::from_millis(100)).unwrap().0;
+                                let read_pos = state.read_pos.load(Ordering::Relaxed);
+                                let keep_from = read_pos.saturating_sub(KEEP_BEHIND);
+                                let drop_to = keep_from.min(b.base + b.bytes.len() as u64);
+                                if drop_to > b.base {
+                                    let skip = (drop_to - b.base) as usize;
+                                    b.bytes.drain(..skip);
+                                    b.base = drop_to;
+                                    break;
+                                }
+                            }
                         }
                     }
                     state.cv.notify_all();
@@ -1110,9 +1225,35 @@ impl std::io::Read for HttpStream {
             }
             if self.pos < b.base {
                 // A jump behind the buffered window; ask the worker for it.
+                let target = self.pos;
                 drop(b);
-                self.state.request_seek(self.pos);
+                self.state.request_seek(target);
                 b = self.state.buf.lock().unwrap();
+                let started = std::time::Instant::now();
+                loop {
+                    if let Some(e) = &b.error {
+                        return Err(std::io::Error::other(e.clone()));
+                    }
+                    let end = b.base + b.bytes.len() as u64;
+                    if self.state.sparse_covers(target) || (target >= b.base && target < end) {
+                        break;
+                    }
+                    if b.complete && b.base <= target && target >= end {
+                        break;
+                    }
+                    let (next, _) = self
+                        .state
+                        .cv
+                        .wait_timeout(b, Duration::from_millis(250))
+                        .unwrap();
+                    b = next;
+                    if started.elapsed() > Duration::from_secs(8) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "audio seek stalled",
+                        ));
+                    }
+                }
                 continue;
             }
             if self.pos > end && !b.complete {
@@ -1216,8 +1357,12 @@ impl std::io::Seek for HttpStream {
                 return Err(std::io::Error::other(e.clone()));
             }
             let end = b.base + b.bytes.len() as u64;
-            if (target >= b.base && target <= end) || b.complete || self.state.sparse_covers(target)
-            {
+            if self.state.sparse_covers(target) || (target >= b.base && target <= end) {
+                break;
+            }
+            // Only accept completion for the current window; a stale complete from
+            // before the seek was processed must not satisfy a new target.
+            if b.complete && b.base <= target && target >= end {
                 break;
             }
             if indexed && !retried && started.elapsed() > Duration::from_secs(3) {
@@ -1304,13 +1449,20 @@ where
     let mut b = state.buf.lock().unwrap();
     loop {
         if let Some(e) = &b.error {
-            bail!("{e}");
+            let err = e.clone();
+            drop(b);
+            state.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            state.cv.notify_all();
+            bail!("{err}");
         }
         if b.total > 0 && (b.bytes.len() >= STREAM_START || b.complete) {
             break;
         }
         if b.complete {
             if b.bytes.is_empty() {
+                drop(b);
+                state.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                state.cv.notify_all();
                 bail!("the audio stream returned no data");
             }
             if b.total == 0 {
@@ -1324,6 +1476,9 @@ where
             .unwrap();
         b = next;
         if started.elapsed() > Duration::from_secs(30) {
+            drop(b);
+            state.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            state.cv.notify_all();
             bail!("audio stream timed out while buffering");
         }
     }

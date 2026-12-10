@@ -85,12 +85,31 @@ impl Config {
         if let Some(dir) = p.parent() {
             fs::create_dir_all(dir)?;
         }
-        fs::write(&p, serde_json::to_string_pretty(self)?)?;
+        let bytes = serde_json::to_string_pretty(self)?;
+        let tmp = p.with_extension("json.tmp");
+        {
+            use std::io::Write;
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)?
+            };
+            #[cfg(not(unix))]
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(bytes.as_bytes())?;
+            file.sync_all()?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
         }
+        std::fs::rename(&tmp, &p)?;
         Ok(())
     }
 
