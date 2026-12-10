@@ -1,13 +1,15 @@
-# Suisho — Music, clearly.
+# Suisho
+
+**Music, clearly.**
 
 A crystal-clear desktop music player for **Arch Linux**, written in Rust.
-Search YouTube, play the audio, and read along with synced lyrics — rendered in
-the Suisho Figma design: a blurred artwork stage, a focused now-playing panel,
-and seven lines of lyrics that breathe with the song.
+Search YouTube, play audio, and read along with synced lyrics in a native
+`egui` interface — blurred artwork stage, focused now-playing panel, and lyrics
+that stay in step with the song.
 
-![Suisho now playing](docs/preview.png)
+![Suisho screenshot](docs/screenshot.png)
 
-## What it does
+## Features
 
 - **Now Playing** — the Figma player frame: 440 px artwork with depth shadow,
   title/artist, progress with remaining time, transport, volume, and a lyrics
@@ -253,7 +255,22 @@ the fallback artwork tile. Fresh installs open on the library so there is no
 placeholder track or invented lyrics; once you play something, Suisho restores
 that song and position on the next launch.
 
+## Contributing
+
+Issues and pull requests are welcome.
+
+Before opening a PR:
+
+```bash
+cargo fmt
+cargo clippy
+cargo test
+```
+
+Please keep changes focused and include a short note on what was tested.
+
 ## License
 
-MIT for the application code. Inter is distributed under the SIL Open Font
-License; see `assets/fonts/`.
+This project is licensed under the [MIT License](LICENSE).
+
+Inter is bundled under the [SIL Open Font License](assets/fonts/OFL-Inter.txt).
