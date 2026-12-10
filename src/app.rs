@@ -3036,8 +3036,11 @@ impl eframe::App for SuishoApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Persist exactly where the user left off, even if the periodic save
-        // has not fired yet.
-        self.save_last();
+        // has not fired yet. Don't overwrite a saved session that was never
+        // restored (e.g. the app was closed during the startup splash).
+        if self.restore_pending.is_none() {
+            self.save_last();
+        }
     }
 }
 
