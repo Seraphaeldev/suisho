@@ -228,6 +228,7 @@ pub struct SuishoApp {
 
     lyrics_offset: f32,
     lyrics_manual_until: f64,
+    splash_start: Option<f64>,
 }
 
 impl SuishoApp {
@@ -307,6 +308,7 @@ impl SuishoApp {
             auto_advance_blocked_id: None,
             lyrics_offset: 3.0,
             lyrics_manual_until: 0.0,
+            splash_start: None,
         }
     }
 
@@ -2730,6 +2732,134 @@ impl SuishoApp {
         }
     }
 
+    fn draw_splash(&self, ctx: &egui::Context, t: f64) {
+        fn ease_out(x: f32) -> f32 { 1.0 - (1.0 - x).powi(3) }
+        fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+            let t = t.clamp(0.0, 1.0);
+            Color32::from_rgb(
+                (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t) as u8,
+                (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t) as u8,
+                (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
+            )
+        }
+        let screen = ctx.viewport_rect();
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("splash")));
+        let fade_out = ((1.6 - t) / 0.2).clamp(0.0, 1.0) as f32;
+        let alpha = (t / 0.2).clamp(0.0, 1.0) as f32 * fade_out;
+        // Soft near-black background.
+        p.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x16, (255.0 * fade_out) as u8));
+
+        let cx = screen.center().x;
+        let cy = screen.center().y - 20.0;
+        let icon = 168.0f32;
+        let r = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(icon));
+
+        // Rounded-square icon gradient (aqua -> blue -> indigo).
+        let n = 48;
+        for i in 0..n {
+            let f0 = i as f32 / n as f32;
+            let f1 = (i + 1) as f32 / n as f32;
+            let y0 = r.top() + r.height() * f0;
+            let y1 = r.top() + r.height() * f1;
+            let c0 = mix_color(Color32::from_rgb(0x7F, 0xE7, 0xF2), Color32::from_rgb(0x3B, 0x82, 0xF6), f0);
+            let c1 = mix_color(c0, Color32::from_rgb(0x31, 0x2E, 0x81), f0 * 0.65);
+            let c2 = mix_color(Color32::from_rgb(0x7F, 0xE7, 0xF2), Color32::from_rgb(0x3B, 0x82, 0xF6), f1);
+            let c3 = mix_color(c2, Color32::from_rgb(0x31, 0x2E, 0x81), f1 * 0.65);
+            let mut mesh = Mesh::default();
+            let rr = Rect::from_min_max(Pos2::new(r.left(), y0), Pos2::new(r.right(), y1));
+            mesh.colored_vertex(rr.left_top(), Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (255.0 * alpha) as u8));
+            mesh.colored_vertex(rr.right_top(), Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (180.0 * alpha) as u8));
+            mesh.colored_vertex(rr.right_bottom(), Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (180.0 * alpha) as u8));
+            mesh.colored_vertex(rr.left_bottom(), Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (255.0 * alpha) as u8));
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            p.add(Shape::mesh(mesh));
+        }
+        // Icon border / rounded mask approximation.
+        p.rect_stroke(r, CornerRadius::same(36), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(28.0*alpha) as u8)), egui::StrokeKind::Inside);
+
+        // Crystal facets (elongated hexagon) assembling.
+        let assemble = ease_out((((t - 0.0) / 0.8).clamp(0.0, 1.0)) as f32);
+        let spread = (1.0 - assemble) * 14.0;
+        let facet_alpha = (0.35 + 0.65 * assemble) * alpha;
+        let top = Pos2::new(cx, cy - 54.0 - spread);
+        let upper_l = Pos2::new(cx - 26.0 - spread, cy - 24.0 - spread * 0.3);
+        let upper_r = Pos2::new(cx + 26.0 + spread, cy - 24.0 - spread * 0.3);
+        let mid_l = Pos2::new(cx - 26.0 - spread * 0.6, cy + 18.0 + spread * 0.2);
+        let mid_r = Pos2::new(cx + 26.0 + spread * 0.6, cy + 18.0 + spread * 0.2);
+        let bottom = Pos2::new(cx, cy + 56.0 + spread);
+        let center_top = Pos2::new(cx, cy - 6.0);
+        let center_bot = Pos2::new(cx, cy + 18.0);
+
+        let facets: Vec<(Vec<Pos2>, f32)> = vec![
+            (vec![top, upper_r, center_top], 0.95),
+            (vec![top, center_top, upper_l], 0.72),
+            (vec![upper_l, center_top, center_bot, mid_l], 0.42),
+            (vec![upper_r, mid_r, center_bot, center_top], 0.58),
+            (vec![mid_l, center_bot, bottom], 0.28),
+            (vec![center_bot, mid_r, bottom], 0.40),
+            (vec![upper_l, mid_l, bottom, center_bot, center_top], 0.0), // outline helper ignored
+        ];
+        for (pts, a) in facets.iter().take(6) {
+            let mut mesh = Mesh::default();
+            let col = Color32::from_rgba_unmultiplied(255, 255, 255, (a * 255.0 * facet_alpha) as u8);
+            for pt in pts { mesh.colored_vertex(*pt, col); }
+            for i in 2..pts.len() { mesh.add_triangle(0, (i - 1) as u32, i as u32); }
+            p.add(Shape::mesh(mesh));
+        }
+        // Crystal outline.
+        let outline = vec![top, upper_r, mid_r, bottom, mid_l, upper_l, top];
+        p.add(Shape::line(outline, Stroke::new(1.2, Color32::from_rgba_unmultiplied(255,255,255,(120.0*facet_alpha) as u8))));
+        p.line_segment([top, bottom], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(70.0*facet_alpha) as u8)));
+        p.line_segment([upper_l, upper_r], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(70.0*facet_alpha) as u8)));
+        p.line_segment([upper_l, center_bot], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(50.0*facet_alpha) as u8)));
+        p.line_segment([upper_r, center_bot], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(50.0*facet_alpha) as u8)));
+
+        // Diagonal light glint sweep (0.6–1.1s).
+        let gl = (((t - 0.6) / 0.5).clamp(0.0, 1.0)) as f32;
+        if gl > 0.0 && gl < 1.0 {
+            let gx = r.left() + r.width() * (gl * 1.4 - 0.2);
+            let glint = Rect::from_center_size(Pos2::new(gx, cy - 18.0), Vec2::new(26.0, icon * 1.2));
+            let mut mesh = Mesh::default();
+            let c = Color32::from_rgba_unmultiplied(255,255,255,(55.0*alpha*(1.0-(gl-0.5).abs()*1.6).max(0.0)) as u8);
+            let tcol = Color32::TRANSPARENT;
+            mesh.colored_vertex(glint.left_top(), tcol);
+            mesh.colored_vertex(glint.center_top(), c);
+            mesh.colored_vertex(glint.right_top(), tcol);
+            mesh.colored_vertex(glint.right_bottom(), tcol);
+            mesh.colored_vertex(glint.center_bottom(), c);
+            mesh.colored_vertex(glint.left_bottom(), tcol);
+            mesh.add_triangle(0,1,4); mesh.add_triangle(0,4,5); mesh.add_triangle(1,2,3); mesh.add_triangle(1,3,4);
+            p.add(Shape::mesh(mesh));
+        }
+
+        // Subtle shadow/glow settle (0.9–1.4s).
+        let settle = (((t - 0.9) / 0.5).clamp(0.0, 1.0)) as f32;
+        if settle > 0.0 {
+            p.rect_filled(
+                Rect::from_center_size(Pos2::new(cx, r.bottom() + 18.0), Vec2::new(icon * 0.9, 18.0)),
+                CornerRadius::same(20),
+                Color32::from_rgba_unmultiplied(40, 120, 255, (18.0 * settle * alpha) as u8),
+            );
+        }
+
+        // Wordmark "Suisho" fade in with blur-to-sharp approximation.
+        let text_t = (((t - 0.9) / 0.4).clamp(0.0, 1.0)) as f32;
+        if text_t > 0.0 {
+            let blur = (1.0 - text_t) * 2.0;
+            let col = Color32::from_rgba_unmultiplied(245, 248, 255, (220.0 * text_t * alpha) as u8);
+            let pos = Pos2::new(cx, r.bottom() + 54.0);
+            // Blur approximation: draw faint offset copies.
+            if blur > 0.05 {
+                let bcol = Color32::from_rgba_unmultiplied(245, 248, 255, (60.0 * text_t * alpha) as u8);
+                for off in [Vec2::new(-blur,0.0), Vec2::new(blur,0.0), Vec2::new(0.0,-blur), Vec2::new(0.0,blur)] {
+                    p.text(pos + off, Align2::CENTER_CENTER, "Suisho", FontId::proportional(30.0), bcol);
+                }
+            }
+            p.text(pos, Align2::CENTER_CENTER, "Suisho", FontId::proportional(30.0), col);
+        }
+    }
+
     fn toast_ui(&mut self, ctx: &egui::Context, now: f64) {
         let Some((msg, until)) = self.toast.clone() else {
             return;
@@ -2769,6 +2899,16 @@ impl eframe::App for SuishoApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
+
+        if self.splash_start.is_none() {
+            self.splash_start = Some(now);
+        }
+        let splash_t = now - self.splash_start.unwrap();
+        if splash_t < 1.6 {
+            self.draw_splash(&ctx, splash_t);
+            ctx.request_repaint();
+            return;
+        }
 
         // Bring back the track from the last session, paused at its saved
         // position (or playing if it was playing when the app closed).
