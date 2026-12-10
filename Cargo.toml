@@ -1,0 +1,37 @@
+[package]
+name = "suisho"
+version = "0.1.0"
+edition = "2021"
+description = "Suisho — Music, clearly. A crystal-clear desktop music player for Arch Linux."
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "wayland",
+    "x11",
+    "default_fonts",
+    "clipboard",
+    "links",
+    "accesskit",
+] }
+egui = "0.38"
+rodio = { version = "0.23", default-features = false, features = [
+    "playback",
+    "mp4",
+    "mp3",
+    "vorbis",
+    "wav",
+] }
+ureq = "3.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "7"
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+urlencoding = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Suisho
+GenericName=Music Player
+Comment=Music, clearly. Search YouTube, play, and read along with lyrics.
+Exec=/home/sandhyaps/.local/bin/suisho
+Icon=suisho
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;player;youtube;lyrics;audio;
+StartupNotify=true
+StartupWMClass=suisho

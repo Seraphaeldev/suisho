@@ -1,0 +1,170 @@
+//! Audio playback: a thin wrapper around rodio 0.23's device sink and player.
+
+use anyhow::{Context, Result};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use std::fs::File;
+use std::path::Path;
+
+pub struct AudioEngine {
+    stream: Option<MixerDeviceSink>,
+    player: Option<Player>,
+    volume: f32,
+    last: Option<(std::path::PathBuf, f64)>,
+    /// True when the current track is a network stream, which cannot be
+    /// replayed from disk and has to be re-opened instead.
+    streaming: bool,
+    pub duration: f64,
+}
+
+impl AudioEngine {
+    pub fn new(volume: f32) -> Self {
+        Self {
+            stream: None,
+            player: None,
+            volume,
+            last: None,
+            streaming: false,
+            duration: 0.0,
+        }
+    }
+
+    pub fn ensure_stream(&mut self) -> Result<()> {
+        if self.stream.is_none() {
+            let stream = DeviceSinkBuilder::open_default_sink()
+                .context("no audio output device (is PipeWire or ALSA running?)")?;
+            self.stream = Some(stream);
+        }
+        Ok(())
+    }
+
+    /// Replace the current track with the file at `path`.
+    pub fn load(&mut self, path: &Path, duration: f64) -> Result<()> {
+        self.load_at(path, duration, 0.0, true)
+    }
+
+    /// Load `path`, seek to `start` seconds, then either play or stay paused.
+    /// Used to restore the last track exactly where the user left it.
+    pub fn load_at(&mut self, path: &Path, duration: f64, start: f64, play: bool) -> Result<()> {
+        self.ensure_stream()?;
+        let stream = self.stream.as_ref().expect("stream just ensured");
+        let player = Player::connect_new(stream.mixer());
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let source = Decoder::try_from(file).context("decode audio (expected AAC/M4A)")?;
+        // The container knows its own length; this keeps a cached song's
+        // duration correct even when the downloader did not report one.
+        let decoded = source
+            .total_duration()
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        player.set_volume(self.volume);
+        player.append(source);
+        if start > 0.5 {
+            let _ = player.try_seek(std::time::Duration::from_secs_f64(start.max(0.0)));
+        }
+        if !play {
+            player.pause();
+        }
+        self.player = Some(player);
+        self.duration = duration.max(decoded).max(0.0);
+        self.last = Some((path.to_path_buf(), self.duration));
+        self.streaming = false;
+        Ok(())
+    }
+
+    /// Start playback from an already-built source: a decoded file, or a
+    /// network stream that keeps buffering while the song plays.
+    pub fn load_source<S>(&mut self, source: S, duration: f64, start: f64, play: bool) -> Result<()>
+    where
+        S: Source<Item = f32> + Send + 'static,
+    {
+        self.ensure_stream()?;
+        let sink = self.stream.as_ref().expect("stream just ensured");
+        let player = Player::connect_new(sink.mixer());
+        let decoded = source
+            .total_duration()
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        player.set_volume(self.volume);
+        player.append(source);
+        if start > 0.5 {
+            let _ = player.try_seek(std::time::Duration::from_secs_f64(start.max(0.0)));
+        }
+        if !play {
+            player.pause();
+        }
+        self.player = Some(player);
+        self.duration = duration.max(decoded).max(0.0);
+        self.last = None;
+        self.streaming = true;
+        Ok(())
+    }
+
+    /// True when the current track was streamed, so `replay` cannot reuse it.
+    pub fn is_streaming(&self) -> bool {
+        self.streaming
+    }
+
+    pub fn play(&mut self) {
+        if let Some(p) = &self.player {
+            p.play();
+        }
+    }
+
+    pub fn pause(&mut self) {
+        if let Some(p) = &self.player {
+            p.pause();
+        }
+    }
+
+    /// Start the current file again from the beginning (repeat-one).
+    pub fn replay(&mut self) -> Result<()> {
+        match self.last.clone() {
+            Some((path, duration)) => self.load(&path, duration),
+            None => Ok(()),
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.player.as_ref().map(|p| p.is_paused()).unwrap_or(true)
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.player.is_some()
+    }
+
+    pub fn position(&self) -> f64 {
+        self.player
+            .as_ref()
+            .map(|p| p.get_pos().as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    pub fn seek(&mut self, secs: f64) {
+        if let Some(p) = &self.player {
+            let _ = p.try_seek(std::time::Duration::from_secs_f64(secs.max(0.0)));
+        }
+    }
+
+    pub fn set_volume(&mut self, v: f32) {
+        self.volume = v.clamp(0.0, 1.0);
+        if let Some(p) = &self.player {
+            p.set_volume(self.volume);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(p) = &self.player {
+            p.stop();
+        }
+        self.player = None;
+        self.duration = 0.0;
+    }
+
+    /// True once the queued source has finished playing.
+    pub fn finished(&self) -> bool {
+        self.player
+            .as_ref()
+            .map(|p| p.empty() && !p.is_paused())
+            .unwrap_or(false)
+    }
+}
