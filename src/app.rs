@@ -228,7 +228,7 @@ pub struct SuishoApp {
 
     lyrics_offset: f32,
     lyrics_manual_until: f64,
-    splash_start: Option<f64>,
+    splash_start: Option<std::time::Instant>,
 }
 
 impl SuishoApp {
@@ -2732,7 +2732,7 @@ impl SuishoApp {
         }
     }
 
-    fn draw_splash(&self, ctx: &egui::Context, t: f64) {
+    fn draw_splash(&self, p: &egui::Painter, t: f64, screen: Rect) {
         fn ease_out(x: f32) -> f32 { 1.0 - (1.0 - x).powi(3) }
         fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
             let t = t.clamp(0.0, 1.0);
@@ -2742,11 +2742,6 @@ impl SuishoApp {
                 (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
             )
         }
-        let screen = ctx.content_rect();
-        #[allow(deprecated)]
-        let splash_id = egui::Id::new("suisho_splash");
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, splash_id));
-        let p = &painter;
         let fade_out = ((1.5 - t) / 0.1).clamp(0.0, 1.0) as f32;
         let alpha = fade_out;
         // Soft near-black background.
@@ -2916,13 +2911,22 @@ impl eframe::App for SuishoApp {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
 
-        if self.splash_start.is_none() {
-            self.splash_start = Some(now);
-        }
-        let splash_t = now - self.splash_start.unwrap();
-        if splash_t < 1.5 {
-            self.draw_splash(&ctx, splash_t);
-            ctx.request_repaint();
+        let splash_start = *self.splash_start.get_or_insert_with(std::time::Instant::now);
+        let splash_t = splash_start.elapsed().as_secs_f64();
+        if splash_t < 1.6 {
+            let screen = ctx.input(|i| i.viewport_rect());
+            #[allow(deprecated)]
+            let splash_area_id = egui::Id::new("suisho_splash_area");
+            egui::Area::new(splash_area_id)
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .movable(false)
+                .interactable(false)
+                .show(&ctx, |ui| {
+                    ui.allocate_space(screen.size());
+                    self.draw_splash(ui.painter(), splash_t, screen);
+                });
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
             return;
         }
 
