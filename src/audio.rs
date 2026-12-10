@@ -151,6 +151,7 @@ impl AudioEngine {
             .unwrap_or(0.0)
     }
 
+    #[allow(dead_code)]
     pub fn seek(&mut self, secs: f64) -> Result<()> {
         let Some(p) = &self.player else {
             return Ok(());

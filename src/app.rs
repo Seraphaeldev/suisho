@@ -2742,10 +2742,13 @@ impl SuishoApp {
                 (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t) as u8,
             )
         }
-        let screen = ctx.viewport_rect();
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("splash")));
-        let fade_out = ((1.6 - t) / 0.2).clamp(0.0, 1.0) as f32;
-        let alpha = (t / 0.2).clamp(0.0, 1.0) as f32 * fade_out;
+        let screen = ctx.content_rect();
+        #[allow(deprecated)]
+        let splash_id = egui::Id::new("suisho_splash");
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, splash_id));
+        let p = &painter;
+        let fade_out = ((1.5 - t) / 0.1).clamp(0.0, 1.0) as f32;
+        let alpha = fade_out;
         // Soft near-black background.
         p.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x16, (255.0 * fade_out) as u8));
 
@@ -2755,28 +2758,41 @@ impl SuishoApp {
         let r = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(icon));
 
         // Rounded-square icon gradient (aqua -> blue -> indigo).
-        let n = 48;
+        let n = 64;
+        let cr = 36.0f32;
         for i in 0..n {
             let f0 = i as f32 / n as f32;
             let f1 = (i + 1) as f32 / n as f32;
             let y0 = r.top() + r.height() * f0;
             let y1 = r.top() + r.height() * f1;
+            let yc = (y0 + y1) * 0.5;
+            let dy = if yc < r.top() + cr {
+                (cr - (yc - r.top())).clamp(0.0, cr)
+            } else if yc > r.bottom() - cr {
+                (yc - (r.bottom() - cr)).clamp(0.0, cr)
+            } else {
+                0.0
+            };
+            let inset = if dy > 0.0 { cr - (cr * cr - dy * dy).max(0.0).sqrt() } else { 0.0 };
+            let x0 = r.left() + inset;
+            let x1 = r.right() - inset;
+            if x1 <= x0 { continue; }
             let c0 = mix_color(Color32::from_rgb(0x7F, 0xE7, 0xF2), Color32::from_rgb(0x3B, 0x82, 0xF6), f0);
             let c1 = mix_color(c0, Color32::from_rgb(0x31, 0x2E, 0x81), f0 * 0.65);
             let c2 = mix_color(Color32::from_rgb(0x7F, 0xE7, 0xF2), Color32::from_rgb(0x3B, 0x82, 0xF6), f1);
             let c3 = mix_color(c2, Color32::from_rgb(0x31, 0x2E, 0x81), f1 * 0.65);
             let mut mesh = Mesh::default();
-            let rr = Rect::from_min_max(Pos2::new(r.left(), y0), Pos2::new(r.right(), y1));
+            let rr = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
             mesh.colored_vertex(rr.left_top(), Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (255.0 * alpha) as u8));
-            mesh.colored_vertex(rr.right_top(), Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (180.0 * alpha) as u8));
-            mesh.colored_vertex(rr.right_bottom(), Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (180.0 * alpha) as u8));
+            mesh.colored_vertex(rr.right_top(), Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (190.0 * alpha) as u8));
+            mesh.colored_vertex(rr.right_bottom(), Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (190.0 * alpha) as u8));
             mesh.colored_vertex(rr.left_bottom(), Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (255.0 * alpha) as u8));
             mesh.add_triangle(0, 1, 2);
             mesh.add_triangle(0, 2, 3);
             p.add(Shape::mesh(mesh));
         }
-        // Icon border / rounded mask approximation.
-        p.rect_stroke(r, CornerRadius::same(36), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(28.0*alpha) as u8)), egui::StrokeKind::Inside);
+        // Icon border.
+        p.rect_stroke(r, CornerRadius::same(cr as u8), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(28.0*alpha) as u8)), egui::StrokeKind::Inside);
 
         // Crystal facets (elongated hexagon) assembling.
         let assemble = ease_out((((t - 0.0) / 0.8).clamp(0.0, 1.0)) as f32);
@@ -2904,7 +2920,7 @@ impl eframe::App for SuishoApp {
             self.splash_start = Some(now);
         }
         let splash_t = now - self.splash_start.unwrap();
-        if splash_t < 1.6 {
+        if splash_t < 1.5 {
             self.draw_splash(&ctx, splash_t);
             ctx.request_repaint();
             return;
