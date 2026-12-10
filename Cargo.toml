@@ -2,8 +2,8 @@
 name = "suisho"
 version = "0.1.0"
 edition = "2021"
-description = "Suisho — Music, clearly. A crystal-clear desktop music player for Arch Linux."
-license = "MIT"
+description = "Suisho — Music, clearly. A native desktop music player for Linux and macOS."
+license = "Apache-2.0"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = [
