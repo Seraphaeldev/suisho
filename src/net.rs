@@ -1220,6 +1220,10 @@ impl std::io::Read for HttpStream {
                 self.state.read_pos.store(self.pos, Ordering::Relaxed);
                 return Ok(n);
             }
+            let total = b.total.max(self.total);
+            if total > 0 && self.pos >= total {
+                return Ok(0);
+            }
             if b.complete && self.pos >= end {
                 return Ok(0);
             }
