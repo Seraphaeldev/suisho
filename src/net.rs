@@ -756,6 +756,9 @@ struct StreamBuf {
     base: u64,
     bytes: Vec<u8>,
     total: u64,
+    /// True when `total` came from the server (Content-Range/Content-Length),
+    /// not from bytes observed so far.
+    total_known: bool,
     complete: bool,
     error: Option<String>,
 }
@@ -1089,8 +1092,9 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
         ));
         {
             let mut b = state.buf.lock().unwrap();
-            if b.total == 0 {
+            if b.total == 0 && total > 0 {
                 b.total = total;
+                b.total_known = true;
             }
             state.cv.notify_all();
         }
@@ -1112,8 +1116,9 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                     {
                         let mut b = state.buf.lock().unwrap();
                         b.complete = true;
-                        if b.total == 0 {
+                        if b.total == 0 || !b.total_known {
                             b.total = b.base + b.bytes.len() as u64;
+                            b.total_known = true;
                         }
                         state.cv.notify_all();
                     }
@@ -1146,8 +1151,13 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                         b.bytes.clear();
                     }
                     b.bytes.extend_from_slice(&chunk[..n]);
-                    if b.total < pos + n as u64 {
-                        b.total = pos + n as u64;
+                    let end_pos = pos + n as u64;
+                    if b.total < end_pos {
+                        // Only extend total for unknown-length responses; a known
+                        // server total must not be overwritten by bytes observed.
+                        if !b.total_known {
+                            b.total = end_pos;
+                        }
                     }
                     pos += n as u64;
                     // A huge file (an hour-long mix) must not grow without
@@ -1221,7 +1231,7 @@ impl std::io::Read for HttpStream {
                 return Ok(n);
             }
             let total = b.total.max(self.total);
-            if total > 0 && self.pos >= total {
+            if (b.total_known || b.complete) && total > 0 && self.pos >= total {
                 return Ok(0);
             }
             if b.complete && self.pos >= end {
@@ -1432,6 +1442,7 @@ where
             base: 0,
             bytes: Vec::new(),
             total: 0,
+            total_known: false,
             complete: false,
             error: None,
         }),
