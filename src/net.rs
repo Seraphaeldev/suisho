@@ -1545,12 +1545,30 @@ pub fn fetch_lyrics(id: &str, track: &str, artist: &str, duration: f64) -> Lyric
     // includes "no lyrics" so a miss is not looked up again on every play.
     let cache = cache_path("lyrics", &format!("{id}.json"));
     if let Ok(text) = fs::read_to_string(&cache) {
-        if let Ok(lyrics) = serde_json::from_str::<Lyrics>(&text) {
+        if let Ok(mut lyrics) = serde_json::from_str::<Lyrics>(&text) {
+            if !lyrics.synced && !lyrics.lines.is_empty() && duration > 1.0 {
+                let n = lyrics.lines.len() as f64;
+                let step = duration / n;
+                for (i, line) in lyrics.lines.iter_mut().enumerate() {
+                    line.at = Some((i as f64 * step).min(duration));
+                }
+                lyrics.synced = true;
+            }
             return lyrics;
         }
     }
 
-    let lyrics = lookup_lyrics(track, artist, duration);
+    let mut lyrics = lookup_lyrics(track, artist, duration);
+    // If only plain lyrics are available, estimate timing so the panel can follow
+    // playback instead of staying static.
+    if !lyrics.synced && !lyrics.lines.is_empty() && duration > 1.0 {
+        let n = lyrics.lines.len() as f64;
+        let step = duration / n;
+        for (i, line) in lyrics.lines.iter_mut().enumerate() {
+            line.at = Some((i as f64 * step).min(duration));
+        }
+        lyrics.synced = true;
+    }
     if let Ok(text) = serde_json::to_string(&lyrics) {
         write_cache(&cache, text.as_bytes());
     }

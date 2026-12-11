@@ -229,6 +229,9 @@ pub struct SuishoApp {
     lyrics_offset: f32,
     lyrics_manual_until: f64,
     splash_start: Option<std::time::Instant>,
+    /// Wall-clock fallback for playback position when the audio backend reports 0.
+    clock_base: f64,
+    clock_started: Option<std::time::Instant>,
 }
 
 impl SuishoApp {
@@ -309,6 +312,8 @@ impl SuishoApp {
             lyrics_offset: 3.0,
             lyrics_manual_until: 0.0,
             splash_start: None,
+            clock_base: 0.0,
+            clock_started: None,
         }
     }
 
@@ -392,6 +397,12 @@ impl SuishoApp {
                             self.seek_hint = if start > 0.5 { start } else { 0.0 };
                             self.seek_pending = false;
                             self.auto_advance_blocked_id = None;
+                            self.clock_base = start.max(0.0);
+                            self.clock_started = if self.audio.is_paused() {
+                                None
+                            } else {
+                                Some(std::time::Instant::now())
+                            };
                             self.track = Some(Track {
                                 id: id.clone(),
                                 title,
@@ -446,12 +457,25 @@ impl SuishoApp {
                 Msg::SeekDone { position } => {
                     self.seek_pending = false;
                     self.seek_hint = position;
+                    self.clock_base = position;
+                    if !self.audio.is_paused() {
+                        self.clock_started = Some(std::time::Instant::now());
+                    }
                     self.save_last();
                 }
                 Msg::SeekError(e) => {
                     self.seek_pending = false;
                     // Keep the real playback position; don't persist the failed target.
                     self.seek_hint = 0.0;
+                    let base = self.audio.position();
+                    if base > 0.05 {
+                        self.clock_base = base;
+                        if !self.audio.is_paused() {
+                            self.clock_started = Some(std::time::Instant::now());
+                        }
+                    } else {
+                        // Backend position unknown; keep existing clock as-is.
+                    }
                     self.toast(format!("Seek failed: {e}"), now);
                 }
                 Msg::Progress {
@@ -483,8 +507,10 @@ impl SuishoApp {
         }
 
         // Once playback actually reaches a restored seek, the hint is obsolete.
+        // Don't clear while a seek is pending (backward seeks would be wiped early).
         if self.audio.is_loaded()
             && !self.audio.is_paused()
+            && !self.seek_pending
             && self.seek_hint > 0.0
             && self.audio.position() >= self.seek_hint
         {
@@ -803,9 +829,15 @@ impl SuishoApp {
         }
         if self.audio.is_loaded() {
             if self.audio.is_paused() {
+                let base = self.confirmed_position();
                 self.audio.play();
+                self.clock_base = base;
+                self.clock_started = Some(std::time::Instant::now());
             } else {
+                let base = self.confirmed_position();
                 self.audio.pause();
+                self.clock_base = base;
+                self.clock_started = None;
             }
             self.save_last();
         } else if self.loading.is_none() {
@@ -851,12 +883,28 @@ impl SuishoApp {
         });
     }
 
-    fn position(&self) -> f64 {
+    fn confirmed_position(&self) -> f64 {
         let pos = self.audio.position();
-        if self.seek_hint > pos + 0.5 {
+        let wall = match self.clock_started {
+            Some(at) => self.clock_base + at.elapsed().as_secs_f64(),
+            None => self.clock_base,
+        };
+        // Trust backend position when it reports progress; fall back to wall clock
+        // only when backend stays at 0 (some streaming sources report no position).
+        if pos > 0.05 { pos } else { wall }
+    }
+
+    fn position(&self) -> f64 {
+        let effective = self.confirmed_position();
+        // During an active seek, show the requested target (including backward seeks).
+        // For restore hints (not pending), only use hint while backend is behind.
+        if self.seek_pending {
+            return self.seek_hint;
+        }
+        if self.seek_hint > effective + 0.5 {
             self.seek_hint
         } else {
-            pos
+            effective
         }
     }
 
@@ -877,7 +925,11 @@ impl SuishoApp {
         let Some(track) = &self.track else {
             return;
         };
-        let position = self.position();
+        let position = if self.seek_pending {
+            self.confirmed_position()
+        } else {
+            self.position()
+        };
         let playing = self.audio.is_loaded() && !self.audio.is_paused();
         self.cfg.last = Some(PlaybackState {
             track: track.saved(),
@@ -1298,7 +1350,7 @@ impl SuishoApp {
         if self.transport_button(
             ui,
             prev_c,
-            Icon::Prev,
+            Icon::Next,
             "Previous track",
             c.f(42.0),
             false,
@@ -1344,7 +1396,7 @@ impl SuishoApp {
         if self.transport_button(
             ui,
             next_c,
-            Icon::Next,
+            Icon::Prev,
             "Next track",
             c.f(42.0),
             false,
@@ -2942,12 +2994,20 @@ impl eframe::App for SuishoApp {
         // Auto-advance when a track ends.
         if self.track.is_some() && self.audio.is_loaded() && self.audio.finished() {
             let finished_id = self.track.as_ref().map(|t| t.id.clone());
+            // Freeze fallback clock so position doesn't drift while handling end-of-track.
+            if self.clock_started.is_some() {
+                self.clock_base = self.confirmed_position();
+                self.clock_started = None;
+            }
             if let Some(err) = self.audio.stream_error() {
                 // A network failure mid-stream can look like EOF to the decoder.
                 // Surface it instead of silently skipping the rest of the track.
                 if self.auto_advance_blocked_id.as_ref() != finished_id.as_ref() {
                     self.auto_advance_blocked_id = finished_id;
+                    let final_pos = self.confirmed_position();
                     self.audio.stop();
+                    self.clock_base = final_pos;
+                    self.clock_started = None;
                     self.toast(format!("Playback interrupted: {err}"), now);
                 }
             } else if self.repeat {
@@ -2957,8 +3017,15 @@ impl eframe::App for SuishoApp {
                     if let Some(track) = self.track.as_ref().map(|t| t.saved()) {
                         self.play_saved(track, None, &ctx);
                     }
-                } else if let Err(e) = self.audio.replay() {
-                    self.toast(format!("Audio error: {e}"), now);
+                } else {
+                    match self.audio.replay() {
+                        Ok(()) => {
+                            self.clock_base = 0.0;
+                            self.clock_started = Some(std::time::Instant::now());
+                            self.seek_hint = 0.0;
+                        }
+                        Err(e) => self.toast(format!("Audio error: {e}"), now),
+                    }
                 }
             } else if self.auto_advance_blocked_id.as_ref() == finished_id.as_ref() {
                 // A previous automatic transition for this track already failed;
@@ -2970,7 +3037,10 @@ impl eframe::App for SuishoApp {
                 self.auto_advance_blocked_id = from;
                 self.start_play(v, &ctx);
             } else {
+                let final_pos = self.confirmed_position();
                 self.audio.stop();
+                self.clock_base = final_pos;
+                self.clock_started = None;
             }
         }
 
