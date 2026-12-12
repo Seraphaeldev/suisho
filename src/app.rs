@@ -2962,10 +2962,10 @@ impl SuishoApp {
             if blur > 0.05 {
                 let bcol = Color32::from_rgba_unmultiplied(245, 248, 255, (60.0 * text_t * alpha) as u8);
                 for off in [Vec2::new(-blur,0.0), Vec2::new(blur,0.0), Vec2::new(0.0,-blur), Vec2::new(0.0,blur)] {
-                    p.text(pos + off, Align2::CENTER_CENTER, "Suisho", FontId::proportional(30.0), bcol);
+                    p.text(pos + off, Align2::CENTER_CENTER, "Suishō", FontId::proportional(30.0), bcol);
                 }
             }
-            p.text(pos, Align2::CENTER_CENTER, "Suisho", FontId::proportional(30.0), col);
+            p.text(pos, Align2::CENTER_CENTER, "Suishō", FontId::proportional(30.0), col);
         }
     }
 
