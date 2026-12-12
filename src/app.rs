@@ -2335,6 +2335,29 @@ impl SuishoApp {
         let art = c.r(980.0, 190.0, 360.0, 360.0);
         theme::drop_shadow(&p, art, c.f(18.0), c.f(30.0), c.f(14.0), 0.45);
         self.paint_cover(ui, art, c.f(18.0));
+        let art_resp = ui
+            .interact(art, Id::unique("library-cover-open"), Sense::click())
+            .on_hover_text("Open player");
+        art_resp.widget_info(|| {
+            let label = match &self.track {
+                Some(track) => format!("Open player for {}", track.title),
+                None => "Open player".to_owned(),
+            };
+            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+        });
+        if art_resp.has_focus() {
+            theme::focus_ring(&p, art, c.f(18.0));
+        }
+        if art_resp.hovered() {
+            ui.painter().rect_filled(
+                art,
+                CornerRadius::same(c.f(18.0) as u8),
+                white(0.05),
+            );
+        }
+        if art_resp.clicked() {
+            self.view = View::Player;
+        }
 
         let (title, artist) = match &self.track {
             Some(track) => {
@@ -2352,12 +2375,32 @@ impl SuishoApp {
         };
         let idle = self.track.is_none();
         let title_font = theme::font(c.f(26.0), Weight::Semi);
+        let title_hit = c.r(980.0, 568.0, 360.0, 56.0);
+        let title_resp = ui
+            .interact(title_hit, Id::unique("library-title-open"), Sense::click())
+            .on_hover_text("Open player");
+        title_resp.widget_info(|| {
+            let label = match &self.track {
+                Some(track) => format!("Open player for {}", track.title),
+                None => "Open player".to_owned(),
+            };
+            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+        });
+        if title_resp.has_focus() {
+            theme::focus_ring(&p, title_hit, c.f(10.0));
+        }
         p.text(
             c.p(984.0, 574.0),
             Align2::LEFT_TOP,
             theme::truncate(&p, &title, title_font.clone(), c.f(352.0)),
             title_font,
-            if idle { white(0.55) } else { theme::WHITE },
+            if idle {
+                white(0.55)
+            } else if title_resp.hovered() {
+                white(0.92)
+            } else {
+                theme::WHITE
+            },
         );
         p.text(
             c.p(984.0, 608.0),
@@ -2371,6 +2414,9 @@ impl SuishoApp {
             theme::font(c.f(15.0), Weight::Regular),
             white(if idle { 0.38 } else { 0.55 }),
         );
+        if title_resp.clicked() {
+            self.view = View::Player;
+        }
 
         // Play / pause
         let play = c.r(984.0, 632.0, 54.0, 54.0);
