@@ -91,7 +91,12 @@ fn get_text(url: &str) -> Result<String> {
         .header("User-Agent", UA)
         .header("Accept", "application/json")
         .call()
-        .map_err(|e| anyhow!("network request failed: {}", redact_sensitive(&e.to_string())))?;
+        .map_err(|e| {
+            anyhow!(
+                "network request failed: {}",
+                redact_sensitive(&e.to_string())
+            )
+        })?;
     let status = res.status().as_u16();
     let body = res
         .body_mut()
@@ -116,7 +121,12 @@ fn get_bytes(url: &str) -> Result<Vec<u8>> {
         .get(url)
         .header("User-Agent", UA)
         .call()
-        .map_err(|e| anyhow!("network request failed: {}", redact_sensitive(&e.to_string())))?;
+        .map_err(|e| {
+            anyhow!(
+                "network request failed: {}",
+                redact_sensitive(&e.to_string())
+            )
+        })?;
     let status = res.status().as_u16();
     let bytes = res.body_mut().read_to_vec().context("read response body")?;
     if !(200..300).contains(&status) {
@@ -333,7 +343,12 @@ fn resolve_audio_url(id: &str, stage: &mut dyn FnMut(&str)) -> Result<(String, f
     let browsers = explicit_browser
         .as_ref()
         .map(|b| vec![b.clone()])
-        .unwrap_or_else(|| browser_candidates(preferred.as_deref()).into_iter().take(0).collect());
+        .unwrap_or_else(|| {
+            browser_candidates(preferred.as_deref())
+                .into_iter()
+                .take(0)
+                .collect()
+        });
 
     let started = std::time::Instant::now();
     match resolve_audio_url_with(id, None, None) {
@@ -652,7 +667,9 @@ where
                 .ok_or_else(|| anyhow!("audio download returned an invalid Content-Range"))?;
             let (start, end, total) = cr;
             if start != 0 || end + 1 != total {
-                bail!("audio download returned a partial range; refusing to publish incomplete file");
+                bail!(
+                    "audio download returned a partial range; refusing to publish incomplete file"
+                );
             }
             (total, Some(total))
         }
@@ -1179,7 +1196,11 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                                 {
                                     break;
                                 }
-                                b = state.cv.wait_timeout(b, Duration::from_millis(100)).unwrap().0;
+                                b = state
+                                    .cv
+                                    .wait_timeout(b, Duration::from_millis(100))
+                                    .unwrap()
+                                    .0;
                                 let read_pos = state.read_pos.load(Ordering::Relaxed);
                                 let keep_from = read_pos.saturating_sub(KEEP_BEHIND);
                                 let drop_to = keep_from.min(b.base + b.bytes.len() as u64);

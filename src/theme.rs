@@ -23,6 +23,12 @@ pub const TRAFFIC_YELLOW: Color32 = Color32::from_rgb(0xFF, 0xBD, 0x2E);
 pub const TRAFFIC_GREEN: Color32 = Color32::from_rgb(0x29, 0xC7, 0x40);
 pub const DANGER: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x63);
 
+/// Opaque backing for small text that sits over the blurred artwork.
+///
+/// A translucent card lets a bright cover through and drops 11 px labels below
+/// AA contrast. Panels that carry secondary copy use this instead.
+pub const PANEL: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1E);
+
 /// White with a 0–1 opacity.
 pub fn white(a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * a.clamp(0.0, 1.0)) as u8)

@@ -53,6 +53,30 @@ struct SearchState {
     results: Vec<Video>,
     busy: bool,
     error: Option<String>,
+    /// The query whose search has finished, so an empty result list can be
+    /// told apart from a search that was never run.
+    completed: Option<String>,
+    /// The query currently in flight, moved to `completed` only when results
+    /// actually arrive.
+    pending: Option<String>,
+}
+
+/// The inputs needed to run a play request again after it failed.
+#[derive(Clone)]
+struct PlayRequest {
+    id: String,
+    raw_title: String,
+    channel: String,
+    known: Option<SavedTrack>,
+    resume: Option<(f64, bool)>,
+}
+
+/// A playback failure that stays on screen until the user retries or dismisses
+/// it, instead of disappearing with a four-second toast.
+#[derive(Clone)]
+struct PlaybackFailure {
+    message: String,
+    retry: Option<PlayRequest>,
 }
 
 #[derive(Clone)]
@@ -140,7 +164,6 @@ enum Msg {
     SeekError(String),
 }
 
-
 #[derive(Clone, Copy)]
 struct Canvas {
     ox: f32,
@@ -198,6 +221,9 @@ pub struct SuishoApp {
     thumb_pending: HashSet<String>,
     thumb_queue: VecDeque<String>,
     toast: Option<(String, f64)>,
+    /// The last play request, kept so a failure can offer “Try again”.
+    last_play: Option<PlayRequest>,
+    playback_error: Option<PlaybackFailure>,
 
     settings_open: bool,
     /// Set when settings opens, so the opening click cannot also dismiss the
@@ -279,6 +305,8 @@ impl SuishoApp {
                 results: Vec::new(),
                 busy: false,
                 error: None,
+                completed: None,
+                pending: None,
             },
             track: restored_track,
             lyrics: Lyrics::default(),
@@ -294,6 +322,8 @@ impl SuishoApp {
             thumb_pending: HashSet::new(),
             thumb_queue: VecDeque::new(),
             toast: None,
+            last_play: None,
+            playback_error: None,
             settings_open: false,
             settings_just_opened: false,
             key_input,
@@ -331,6 +361,10 @@ impl SuishoApp {
                 Msg::Results(v) => {
                     self.search.results = v;
                     self.search.busy = false;
+                    let pending = self.search.pending.take();
+                    // Only call it a finished query if the field still holds it;
+                    // otherwise the user typed something new while this ran.
+                    self.search.completed = pending.filter(|q| q == self.search.query.trim());
 
                     // Artwork is fetched separately so results appear instantly
                     // and the title cards fill in as thumbnails arrive. A small
@@ -348,6 +382,8 @@ impl SuishoApp {
                 Msg::SearchError(e) => {
                     self.search.busy = false;
                     self.search.error = Some(e);
+                    self.search.pending = None;
+                    self.search.completed = None;
                 }
                 Msg::Ytdlp(version) => {
                     self.ytdlp = version;
@@ -420,6 +456,7 @@ impl SuishoApp {
                             self.lyrics_manual_until = 0.0;
                             self.loading_status.clear();
                             self.loading = None;
+                            self.playback_error = None;
                             debug(format_args!(
                                 "{id}: playing from {start:.1}s (stream={})",
                                 self.audio.is_streaming()
@@ -430,8 +467,12 @@ impl SuishoApp {
                         Err(e) => {
                             self.loading = None;
                             self.loading_status.clear();
-                            // Keep the current track intact if one was playing.
-                            self.toast(format!("Audio error: {e}"), now);
+                            // Keep the current track intact if one was playing,
+                            // and keep the failure visible until it is handled.
+                            self.playback_error = Some(PlaybackFailure {
+                                message: format!("Audio error: {e}"),
+                                retry: self.last_play.clone(),
+                            });
                         }
                     }
                 }
@@ -452,7 +493,10 @@ impl SuishoApp {
                 Msg::PlayError(e) => {
                     self.loading = None;
                     self.loading_status.clear();
-                    self.toast(e, now);
+                    self.playback_error = Some(PlaybackFailure {
+                        message: e,
+                        retry: self.last_play.clone(),
+                    });
                 }
                 Msg::SeekDone { position } => {
                     self.seek_pending = false;
@@ -552,6 +596,8 @@ impl SuishoApp {
         };
         self.search.busy = true;
         self.search.error = None;
+        self.search.completed = None;
+        self.search.pending = Some(query.clone());
         self.view = View::Library;
         self.lib_tab = LibTab::Search;
 
@@ -599,6 +645,14 @@ impl SuishoApp {
         if self.loading.is_some() {
             return;
         }
+        self.last_play = Some(PlayRequest {
+            id: id.clone(),
+            raw_title: raw_title.clone(),
+            channel: channel.clone(),
+            known: known.clone(),
+            resume,
+        });
+        self.playback_error = None;
         self.auto_advance_blocked_id = None;
         self.loading = Some(id.clone());
         self.loading_status = "Resolving audio…".to_owned();
@@ -875,7 +929,9 @@ impl SuishoApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let msg = match crate::audio::seek_player(&player, target) {
-                Ok(()) => Msg::SeekDone { position: target.max(0.0) },
+                Ok(()) => Msg::SeekDone {
+                    position: target.max(0.0),
+                },
                 Err(e) => Msg::SeekError(format!("{e:#}")),
             };
             let _ = tx.send(msg);
@@ -891,7 +947,11 @@ impl SuishoApp {
         };
         // Trust backend position when it reports progress; fall back to wall clock
         // only when backend stays at 0 (some streaming sources report no position).
-        if pos > 0.05 { pos } else { wall }
+        if pos > 0.05 {
+            pos
+        } else {
+            wall
+        }
     }
 
     fn position(&self) -> f64 {
@@ -967,8 +1027,11 @@ impl SuishoApp {
             );
         }
 
-        // Backdrop / shade: black 18% at the top to 42% at the bottom.
-        theme::vgrad(&p, screen, black(0.18), black(0.42));
+        // Backdrop / shade: black 52% at the top to 68% at the bottom. A light
+        // cover under the old 18–42% shade dropped small white text to about
+        // 2:1, so the stage is scrimmed enough for AA contrast while the
+        // blurred artwork still shows through.
+        theme::vgrad(&p, screen, black(0.52), black(0.68));
         // Extra calm at the very top so the window controls read cleanly.
         let top = Rect::from_min_size(
             screen.min,
@@ -1053,7 +1116,10 @@ impl SuishoApp {
 
         // Resize grip in the bottom-right corner.
         let grip = Rect::from_min_max(c.p(1418.0, 878.0), c.p(1436.0, 896.0));
-        let g = ui.interact(grip, Id::unique("resize-grip"), Sense::drag());
+        let g = ui
+            .interact(grip, Id::unique("resize-grip"), Sense::drag())
+            .on_hover_text("Resize window — drag or use the arrow keys");
+        g.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Resize window"));
         if g.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
         }
@@ -1062,7 +1128,34 @@ impl SuishoApp {
                 egui::viewport::ResizeDirection::SouthEast,
             ));
         }
+        if g.has_focus() {
+            let delta = ui.input(|i| {
+                let mut delta = Vec2::ZERO;
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    delta.x += 32.0;
+                }
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    delta.x -= 32.0;
+                }
+                if i.key_pressed(egui::Key::ArrowDown) {
+                    delta.y += 32.0;
+                }
+                if i.key_pressed(egui::Key::ArrowUp) {
+                    delta.y -= 32.0;
+                }
+                delta
+            });
+            if delta != Vec2::ZERO {
+                let size = ctx.content_rect().size() + delta;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    size.max(Vec2::new(420.0, 320.0)),
+                ));
+            }
+        }
         let gp = ui.painter();
+        if g.has_focus() {
+            theme::focus_ring(gp, grip, c.f(4.0));
+        }
         for i in 0..3 {
             let off = c.f(4.0 + i as f32 * 4.0);
             theme::line(
@@ -1192,7 +1285,7 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             theme::truncate(&p, &title, title_font.clone(), c.f(max_w)),
             title_font,
-            if idle { white(0.55) } else { theme::WHITE },
+            if idle { white(0.70) } else { theme::WHITE },
         );
 
         let artist_font = theme::font(c.f(20.0), Weight::Regular);
@@ -1201,7 +1294,7 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             theme::truncate(&p, &artist, artist_font.clone(), c.f(max_w)),
             artist_font,
-            white(if idle { 0.38 } else { 0.60 }),
+            white(if idle { 0.62 } else { 0.72 }),
         );
 
         // Favourite — reflects the persisted list for the current track.
@@ -1319,14 +1412,14 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             fmt_time(pos),
             theme::font(c.f(13.0), Weight::Medium),
-            white(0.60),
+            white(0.72),
         );
         p.text(
             c.p(600.0, 669.0),
             Align2::RIGHT_TOP,
             format!("-{}", fmt_time((duration - pos).max(0.0))),
             theme::font(c.f(13.0), Weight::Medium),
-            white(0.60),
+            white(0.72),
         );
     }
 
@@ -1424,6 +1517,7 @@ impl SuishoApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn transport_button(
         &self,
         ui: &mut Ui,
@@ -1439,8 +1533,17 @@ impl SuishoApp {
             .interact(hit, Id::unique(("transport", id)), Sense::click())
             .on_hover_text(label);
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
-        if resp.hovered() {
-            ui.painter().circle_filled(center, size * 0.62, white(0.10));
+        // Active transport controls get the same visible fill as glass_button,
+        // so shuffle and repeat are readable without hovering.
+        let fill = if active {
+            0.28
+        } else if resp.hovered() {
+            0.10
+        } else {
+            0.0
+        };
+        if fill > 0.0 {
+            ui.painter().circle_filled(center, size * 0.62, white(fill));
         }
         if resp.has_focus() {
             theme::focus_ring(ui.painter(), hit, hit.width() * 0.5);
@@ -1549,7 +1652,7 @@ impl SuishoApp {
                     Align2::CENTER_CENTER,
                     format!("Looking up lyrics{dots}"),
                     theme::font(c.f(20.0), Weight::Medium),
-                    white(0.52),
+                    white(0.62),
                 );
                 return;
             }
@@ -1563,9 +1666,13 @@ impl SuishoApp {
             p.text(
                 panel.center() + Vec2::new(0.0, c.f(22.0)),
                 Align2::CENTER_CENTER,
-                "Search a song and Suisho will look it up on LRCLIB.",
+                if self.track.is_some() {
+                    "No lyrics for this track on LRCLIB."
+                } else {
+                    "Search a song and Suisho will look it up on LRCLIB."
+                },
                 theme::font(c.f(15.0), Weight::Regular),
-                white(0.42),
+                white(0.60),
             );
             return;
         }
@@ -1698,7 +1805,7 @@ impl SuishoApp {
 
         let key_ok = self.cfg.key().is_some();
         let label = if key_ok {
-            "YouTube connected"
+            "API key saved"
         } else {
             "Add API key"
         };
@@ -1748,7 +1855,7 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             "S U I S H O",
             theme::font(c.f(11.0), Weight::Semi),
-            white(0.44),
+            white(0.80),
         );
 
         let hero_font = theme::font(c.f(84.0), Weight::Bold);
@@ -1767,7 +1874,7 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             "Search YouTube, play instantly, and read every word.",
             theme::font(c.f(20.0), Weight::Regular),
-            white(0.58),
+            white(0.70),
         );
     }
 
@@ -1819,7 +1926,7 @@ impl SuishoApp {
                 Align2::CENTER_CENTER,
                 label,
                 theme::font(c.f(12.0), Weight::Medium),
-                white(if selected { 0.92 } else { 0.52 }),
+                white(if selected { 0.92 } else { 0.68 }),
             );
             if resp.clicked() {
                 self.lib_tab = tab;
@@ -1840,7 +1947,7 @@ impl SuishoApp {
                 Vec2::splat(c.f(22.0)),
             ),
             Icon::Search,
-            white(0.55),
+            white(0.68),
             1.8,
         );
 
@@ -1852,7 +1959,7 @@ impl SuishoApp {
             text_rect,
             egui::TextEdit::singleline(&mut self.search.query)
                 .id(Id::unique(SEARCH_ID))
-                .hint_text(RichText::new("Search YouTube — song, artist, album").color(white(0.38)))
+                .hint_text(RichText::new("Search YouTube — song, artist, album").color(white(0.72)))
                 .frame(egui::Frame::NONE)
                 .text_color(theme::WHITE)
                 .desired_width(text_rect.width())
@@ -1860,6 +1967,11 @@ impl SuishoApp {
         );
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.start_search(ctx);
+        }
+        if resp.changed() {
+            // A new query has not run yet: don't keep the previous query's
+            // “No results” copy on screen.
+            self.search.completed = None;
         }
         if resp.gained_focus() {
             self.search.error = None;
@@ -1901,6 +2013,10 @@ impl SuishoApp {
             let card = c.r(72.0, 402.0, 836.0, 108.0);
             p.rect_filled(card, CornerRadius::same(c.f(18.0) as u8), white(0.06));
             theme::outline(&p, card, c.f(18.0), white(0.10), c.f(1.0).max(1.0));
+            // The detail line is cut to fit; hovering the card reveals the full
+            // API or network error instead of losing it.
+            ui.interact(card, Id::unique("search-error-detail"), Sense::hover())
+                .on_hover_text(err.clone());
             p.text(
                 c.p(96.0, 426.0),
                 Align2::LEFT_TOP,
@@ -1922,7 +2038,7 @@ impl SuishoApp {
                     c.f(560.0),
                 ),
                 theme::font(c.f(13.0), Weight::Regular),
-                white(0.52),
+                white(0.78),
             );
             let btn = c.r(772.0, 436.0, 112.0, 40.0);
             let r = ui
@@ -1965,13 +2081,33 @@ impl SuishoApp {
         }
 
         if self.search.results.is_empty() {
+            let (line, hint) = match &self.search.completed {
+                Some(query) => (
+                    format!("No results for “{query}”."),
+                    "Check the spelling or try a different search.".to_owned(),
+                ),
+                None if self.search.query.trim().is_empty() => {
+                    ("Search for a song to begin.".to_owned(), String::new())
+                }
+                None => ("Press Enter to search.".to_owned(), String::new()),
+            };
+            let font = theme::font(c.f(15.0), Weight::Regular);
             p.text(
                 c.p(72.0, 404.0),
                 Align2::LEFT_TOP,
-                "Search for a song to begin.",
-                theme::font(c.f(15.0), Weight::Regular),
-                white(0.42),
+                theme::truncate(&p, &line, font.clone(), c.f(760.0)),
+                font,
+                white(0.80),
             );
+            if !hint.is_empty() {
+                p.text(
+                    c.p(72.0, 430.0),
+                    Align2::LEFT_TOP,
+                    hint,
+                    theme::font(c.f(13.0), Weight::Regular),
+                    white(0.72),
+                );
+            }
             return;
         }
 
@@ -1984,7 +2120,7 @@ impl SuishoApp {
                     let gap = 16.0;
                     let card_w = (list.width() - gap) * 0.5;
                     let card_h = c.f(96.0);
-                    let rows = (self.search.results.len() + 1) / 2;
+                    let rows = self.search.results.len().div_ceil(2);
                     for row in 0..rows {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -2024,14 +2160,14 @@ impl SuishoApp {
                 Align2::LEFT_TOP,
                 "No favourites yet.",
                 theme::font(c.f(16.0), Weight::Medium),
-                white(0.55),
+                white(0.72),
             );
             p.text(
                 c.p(72.0, 430.0),
                 Align2::LEFT_TOP,
                 "Play a song and tap the star to keep it here.",
                 theme::font(c.f(14.0), Weight::Regular),
-                white(0.40),
+                white(0.60),
             );
             return;
         }
@@ -2147,7 +2283,7 @@ impl SuishoApp {
                                 text_w,
                             ),
                             theme::font(c.f(12.0), Weight::Regular),
-                            white(0.55),
+                            white(0.72),
                         );
                         if track.duration > 0.0 {
                             p.text(
@@ -2155,7 +2291,7 @@ impl SuishoApp {
                                 Align2::RIGHT_TOP,
                                 fmt_time(track.duration),
                                 theme::font(c.f(11.0), Weight::Medium),
-                                white(0.40),
+                                white(0.80),
                             );
                         }
 
@@ -2297,7 +2433,7 @@ impl SuishoApp {
                 text_w,
             ),
             theme::font(c.f(12.0), Weight::Regular),
-            white(0.46),
+            white(0.72),
         );
         let status_font = theme::font(c.f(10.0), Weight::Medium);
         if loading {
@@ -2321,7 +2457,7 @@ impl SuishoApp {
     fn library_player_card(&mut self, ui: &mut Ui, ctx: &egui::Context, c: Canvas, now: f64) {
         let card = c.r(952.0, 128.0, 416.0, 560.0);
         let p = ui.painter().clone();
-        p.rect_filled(card, CornerRadius::same(c.f(28.0) as u8), white(0.055));
+        p.rect_filled(card, CornerRadius::same(c.f(28.0) as u8), theme::PANEL);
         theme::outline(&p, card, c.f(28.0), white(0.10), c.f(1.0).max(1.0));
 
         p.text(
@@ -2329,31 +2465,20 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             "N O W   P L A Y I N G",
             theme::font(c.f(10.0), Weight::Semi),
-            white(0.44),
+            white(0.62),
         );
 
         let art = c.r(980.0, 190.0, 360.0, 360.0);
         theme::drop_shadow(&p, art, c.f(18.0), c.f(30.0), c.f(14.0), 0.45);
         self.paint_cover(ui, art, c.f(18.0));
+        // Pointer shortcut only: the “Open player” button below is the single
+        // keyboard and screen-reader stop for this action.
         let art_resp = ui
-            .interact(art, Id::unique("library-cover-open"), Sense::click())
+            .interact(art, Id::unique("library-cover-open"), Sense::CLICK)
             .on_hover_text("Open player");
-        art_resp.widget_info(|| {
-            let label = match &self.track {
-                Some(track) => format!("Open player for {}", track.title),
-                None => "Open player".to_owned(),
-            };
-            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
-        });
-        if art_resp.has_focus() {
-            theme::focus_ring(&p, art, c.f(18.0));
-        }
         if art_resp.hovered() {
-            ui.painter().rect_filled(
-                art,
-                CornerRadius::same(c.f(18.0) as u8),
-                white(0.05),
-            );
+            ui.painter()
+                .rect_filled(art, CornerRadius::same(c.f(18.0) as u8), white(0.05));
         }
         if art_resp.clicked() {
             self.view = View::Player;
@@ -2377,25 +2502,15 @@ impl SuishoApp {
         let title_font = theme::font(c.f(26.0), Weight::Semi);
         let title_hit = c.r(980.0, 568.0, 360.0, 56.0);
         let title_resp = ui
-            .interact(title_hit, Id::unique("library-title-open"), Sense::click())
+            .interact(title_hit, Id::unique("library-title-open"), Sense::CLICK)
             .on_hover_text("Open player");
-        title_resp.widget_info(|| {
-            let label = match &self.track {
-                Some(track) => format!("Open player for {}", track.title),
-                None => "Open player".to_owned(),
-            };
-            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
-        });
-        if title_resp.has_focus() {
-            theme::focus_ring(&p, title_hit, c.f(10.0));
-        }
         p.text(
             c.p(984.0, 574.0),
             Align2::LEFT_TOP,
             theme::truncate(&p, &title, title_font.clone(), c.f(352.0)),
             title_font,
             if idle {
-                white(0.55)
+                white(0.70)
             } else if title_resp.hovered() {
                 white(0.92)
             } else {
@@ -2412,7 +2527,7 @@ impl SuishoApp {
                 c.f(352.0),
             ),
             theme::font(c.f(15.0), Weight::Regular),
-            white(if idle { 0.38 } else { 0.55 }),
+            white(if idle { 0.62 } else { 0.72 }),
         );
         if title_resp.clicked() {
             self.view = View::Player;
@@ -2478,7 +2593,13 @@ impl SuishoApp {
         let or = ui
             .interact(open, Id::unique("open-player"), Sense::click())
             .on_hover_text("Open the full player");
-        or.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Open player"));
+        or.widget_info(|| {
+            let label = match &self.track {
+                Some(track) => format!("Open player for {} — {}", track.title, track.artist),
+                None => "Open player".to_owned(),
+            };
+            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+        });
         if or.has_focus() {
             theme::focus_ring(&p, open, c.f(20.0));
         }
@@ -2552,14 +2673,14 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             fmt_time(pos),
             theme::font(c.f(11.0), Weight::Medium),
-            white(0.44),
+            white(0.80),
         );
         p.text(
             c.p(1336.0, 646.0 + 78.0),
             Align2::RIGHT_TOP,
             fmt_time(duration),
             theme::font(c.f(11.0), Weight::Medium),
-            white(0.44),
+            white(0.80),
         );
     }
 
@@ -2567,7 +2688,7 @@ impl SuishoApp {
         // Sits below the gap that holds the seek bar and its timings.
         let card = c.r(952.0, 744.0, 416.0, 84.0);
         let p = ui.painter().clone();
-        p.rect_filled(card, CornerRadius::same(c.f(24.0) as u8), white(0.045));
+        p.rect_filled(card, CornerRadius::same(c.f(24.0) as u8), theme::PANEL);
         theme::outline(&p, card, c.f(24.0), white(0.08), c.f(1.0).max(1.0));
 
         let yt = if !self.ytdlp_checked {
@@ -2585,7 +2706,7 @@ impl SuishoApp {
             yt,
             theme::font(c.f(12.0), Weight::Regular),
             white(if yt_ok || !self.ytdlp_checked {
-                0.48
+                0.62
             } else {
                 0.80
             }),
@@ -2595,7 +2716,7 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             "Space play · Ctrl K search · L lyrics · Esc back",
             theme::font(c.f(11.0), Weight::Regular),
-            white(0.36),
+            white(0.62),
         );
 
         let gear = c.r(1300.0, 760.0, 40.0, 40.0);
@@ -2668,7 +2789,7 @@ impl SuishoApp {
                         "Suisho searches with YouTube Data API v3. Audio plays through yt-dlp; lyrics come from LRCLIB.",
                     )
                     .font(theme::font(12.5, Weight::Regular))
-                    .color(white(0.55)),
+                    .color(white(0.68)),
                 );
                 ui.add_space(8.0);
                 let has_key = self.cfg.key().is_some();
@@ -2679,7 +2800,7 @@ impl SuishoApp {
                         "API key"
                     })
                     .font(theme::font(11.0, Weight::Semi))
-                    .color(white(0.50)),
+                    .color(white(0.62)),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.key_input)
@@ -2749,7 +2870,7 @@ impl SuishoApp {
                             ui.label(
                                 RichText::new("Key removed.")
                                     .font(theme::font(12.0, Weight::Regular))
-                                    .color(white(0.55)),
+                                    .color(white(0.68)),
                             );
                             if ui
                                 .button(RichText::new("Undo").font(theme::font(12.0, Weight::Medium)))
@@ -2780,7 +2901,7 @@ impl SuishoApp {
                     ui.label(
                         RichText::new("Checking yt-dlp…")
                             .font(theme::font(12.5, Weight::Regular))
-                            .color(white(0.55)),
+                            .color(white(0.68)),
                     );
                 } else {
                     match &self.ytdlp {
@@ -2813,7 +2934,7 @@ impl SuishoApp {
                 ui.label(
                     RichText::new(format!("Cache: {}", config::cache_dir().display()))
                         .font(theme::font(11.0, Weight::Regular))
-                        .color(white(0.38)),
+                        .color(white(0.62)),
                 );
                 ui.add_space(6.0);
                 ui.separator();
@@ -2821,7 +2942,7 @@ impl SuishoApp {
                 ui.label(
                     RichText::new("Suisho 0.1 · Music, clearly.")
                         .font(theme::font(11.0, Weight::Regular))
-                        .color(white(0.34)),
+                        .color(white(0.62)),
                 );
             });
 
@@ -2831,7 +2952,9 @@ impl SuishoApp {
     }
 
     fn draw_splash(&self, p: &egui::Painter, t: f64, screen: Rect) {
-        fn ease_out(x: f32) -> f32 { 1.0 - (1.0 - x).powi(3) }
+        fn ease_out(x: f32) -> f32 {
+            1.0 - (1.0 - x).powi(3)
+        }
         fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
             let t = t.clamp(0.0, 1.0);
             Color32::from_rgb(
@@ -2843,7 +2966,11 @@ impl SuishoApp {
         let fade_out = ((1.5 - t) / 0.1).clamp(0.0, 1.0) as f32;
         let alpha = fade_out;
         // Soft near-black background.
-        p.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x16, (255.0 * fade_out) as u8));
+        p.rect_filled(
+            screen,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x16, (255.0 * fade_out) as u8),
+        );
 
         let cx = screen.center().x;
         let cy = screen.center().y - 20.0;
@@ -2866,26 +2993,60 @@ impl SuishoApp {
             } else {
                 0.0
             };
-            let inset = if dy > 0.0 { cr - (cr * cr - dy * dy).max(0.0).sqrt() } else { 0.0 };
+            let inset = if dy > 0.0 {
+                cr - (cr * cr - dy * dy).max(0.0).sqrt()
+            } else {
+                0.0
+            };
             let x0 = r.left() + inset;
             let x1 = r.right() - inset;
-            if x1 <= x0 { continue; }
-            let c0 = mix_color(Color32::from_rgb(0x7F, 0xE7, 0xF2), Color32::from_rgb(0x3B, 0x82, 0xF6), f0);
+            if x1 <= x0 {
+                continue;
+            }
+            let c0 = mix_color(
+                Color32::from_rgb(0x7F, 0xE7, 0xF2),
+                Color32::from_rgb(0x3B, 0x82, 0xF6),
+                f0,
+            );
             let c1 = mix_color(c0, Color32::from_rgb(0x31, 0x2E, 0x81), f0 * 0.65);
-            let c2 = mix_color(Color32::from_rgb(0x7F, 0xE7, 0xF2), Color32::from_rgb(0x3B, 0x82, 0xF6), f1);
+            let c2 = mix_color(
+                Color32::from_rgb(0x7F, 0xE7, 0xF2),
+                Color32::from_rgb(0x3B, 0x82, 0xF6),
+                f1,
+            );
             let c3 = mix_color(c2, Color32::from_rgb(0x31, 0x2E, 0x81), f1 * 0.65);
             let mut mesh = Mesh::default();
             let rr = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
-            mesh.colored_vertex(rr.left_top(), Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (255.0 * alpha) as u8));
-            mesh.colored_vertex(rr.right_top(), Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (190.0 * alpha) as u8));
-            mesh.colored_vertex(rr.right_bottom(), Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (190.0 * alpha) as u8));
-            mesh.colored_vertex(rr.left_bottom(), Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (255.0 * alpha) as u8));
+            mesh.colored_vertex(
+                rr.left_top(),
+                Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (255.0 * alpha) as u8),
+            );
+            mesh.colored_vertex(
+                rr.right_top(),
+                Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (190.0 * alpha) as u8),
+            );
+            mesh.colored_vertex(
+                rr.right_bottom(),
+                Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (190.0 * alpha) as u8),
+            );
+            mesh.colored_vertex(
+                rr.left_bottom(),
+                Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (255.0 * alpha) as u8),
+            );
             mesh.add_triangle(0, 1, 2);
             mesh.add_triangle(0, 2, 3);
             p.add(Shape::mesh(mesh));
         }
         // Icon border.
-        p.rect_stroke(r, CornerRadius::same(cr as u8), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(28.0*alpha) as u8)), egui::StrokeKind::Inside);
+        p.rect_stroke(
+            r,
+            CornerRadius::same(cr as u8),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * alpha) as u8),
+            ),
+            egui::StrokeKind::Inside,
+        );
 
         // Crystal facets (elongated hexagon) assembling.
         let assemble = ease_out((((t - 0.0) / 0.8).clamp(0.0, 1.0)) as f32);
@@ -2911,26 +3072,67 @@ impl SuishoApp {
         ];
         for (pts, a) in facets.iter().take(6) {
             let mut mesh = Mesh::default();
-            let col = Color32::from_rgba_unmultiplied(255, 255, 255, (a * 255.0 * facet_alpha) as u8);
-            for pt in pts { mesh.colored_vertex(*pt, col); }
-            for i in 2..pts.len() { mesh.add_triangle(0, (i - 1) as u32, i as u32); }
+            let col =
+                Color32::from_rgba_unmultiplied(255, 255, 255, (a * 255.0 * facet_alpha) as u8);
+            for pt in pts {
+                mesh.colored_vertex(*pt, col);
+            }
+            for i in 2..pts.len() {
+                mesh.add_triangle(0, (i - 1) as u32, i as u32);
+            }
             p.add(Shape::mesh(mesh));
         }
         // Crystal outline.
         let outline = vec![top, upper_r, mid_r, bottom, mid_l, upper_l, top];
-        p.add(Shape::line(outline, Stroke::new(1.2, Color32::from_rgba_unmultiplied(255,255,255,(120.0*facet_alpha) as u8))));
-        p.line_segment([top, bottom], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(70.0*facet_alpha) as u8)));
-        p.line_segment([upper_l, upper_r], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(70.0*facet_alpha) as u8)));
-        p.line_segment([upper_l, center_bot], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(50.0*facet_alpha) as u8)));
-        p.line_segment([upper_r, center_bot], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(50.0*facet_alpha) as u8)));
+        p.add(Shape::line(
+            outline,
+            Stroke::new(
+                1.2,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (120.0 * facet_alpha) as u8),
+            ),
+        ));
+        p.line_segment(
+            [top, bottom],
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (70.0 * facet_alpha) as u8),
+            ),
+        );
+        p.line_segment(
+            [upper_l, upper_r],
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (70.0 * facet_alpha) as u8),
+            ),
+        );
+        p.line_segment(
+            [upper_l, center_bot],
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (50.0 * facet_alpha) as u8),
+            ),
+        );
+        p.line_segment(
+            [upper_r, center_bot],
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (50.0 * facet_alpha) as u8),
+            ),
+        );
 
         // Diagonal light glint sweep (0.6–1.1s).
         let gl = (((t - 0.6) / 0.5).clamp(0.0, 1.0)) as f32;
         if gl > 0.0 && gl < 1.0 {
             let gx = r.left() + r.width() * (gl * 1.4 - 0.2);
-            let glint = Rect::from_center_size(Pos2::new(gx, cy - 18.0), Vec2::new(26.0, icon * 1.2));
+            let glint =
+                Rect::from_center_size(Pos2::new(gx, cy - 18.0), Vec2::new(26.0, icon * 1.2));
             let mut mesh = Mesh::default();
-            let c = Color32::from_rgba_unmultiplied(255,255,255,(55.0*alpha*(1.0-(gl-0.5).abs()*1.6).max(0.0)) as u8);
+            let c = Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                (55.0 * alpha * (1.0 - (gl - 0.5).abs() * 1.6).max(0.0)) as u8,
+            );
             let tcol = Color32::TRANSPARENT;
             mesh.colored_vertex(glint.left_top(), tcol);
             mesh.colored_vertex(glint.center_top(), c);
@@ -2938,7 +3140,10 @@ impl SuishoApp {
             mesh.colored_vertex(glint.right_bottom(), tcol);
             mesh.colored_vertex(glint.center_bottom(), c);
             mesh.colored_vertex(glint.left_bottom(), tcol);
-            mesh.add_triangle(0,1,4); mesh.add_triangle(0,4,5); mesh.add_triangle(1,2,3); mesh.add_triangle(1,3,4);
+            mesh.add_triangle(0, 1, 4);
+            mesh.add_triangle(0, 4, 5);
+            mesh.add_triangle(1, 2, 3);
+            mesh.add_triangle(1, 3, 4);
             p.add(Shape::mesh(mesh));
         }
 
@@ -2946,7 +3151,10 @@ impl SuishoApp {
         let settle = (((t - 0.9) / 0.5).clamp(0.0, 1.0)) as f32;
         if settle > 0.0 {
             p.rect_filled(
-                Rect::from_center_size(Pos2::new(cx, r.bottom() + 18.0), Vec2::new(icon * 0.9, 18.0)),
+                Rect::from_center_size(
+                    Pos2::new(cx, r.bottom() + 18.0),
+                    Vec2::new(icon * 0.9, 18.0),
+                ),
                 CornerRadius::same(20),
                 Color32::from_rgba_unmultiplied(40, 120, 255, (18.0 * settle * alpha) as u8),
             );
@@ -2956,16 +3164,116 @@ impl SuishoApp {
         let text_t = (((t - 0.9) / 0.4).clamp(0.0, 1.0)) as f32;
         if text_t > 0.0 {
             let blur = (1.0 - text_t) * 2.0;
-            let col = Color32::from_rgba_unmultiplied(245, 248, 255, (220.0 * text_t * alpha) as u8);
+            let col =
+                Color32::from_rgba_unmultiplied(245, 248, 255, (220.0 * text_t * alpha) as u8);
             let pos = Pos2::new(cx, r.bottom() + 54.0);
             // Blur approximation: draw faint offset copies.
             if blur > 0.05 {
-                let bcol = Color32::from_rgba_unmultiplied(245, 248, 255, (60.0 * text_t * alpha) as u8);
-                for off in [Vec2::new(-blur,0.0), Vec2::new(blur,0.0), Vec2::new(0.0,-blur), Vec2::new(0.0,blur)] {
-                    p.text(pos + off, Align2::CENTER_CENTER, "Suishō", FontId::proportional(30.0), bcol);
+                let bcol =
+                    Color32::from_rgba_unmultiplied(245, 248, 255, (60.0 * text_t * alpha) as u8);
+                for off in [
+                    Vec2::new(-blur, 0.0),
+                    Vec2::new(blur, 0.0),
+                    Vec2::new(0.0, -blur),
+                    Vec2::new(0.0, blur),
+                ] {
+                    p.text(
+                        pos + off,
+                        Align2::CENTER_CENTER,
+                        "Suishō",
+                        FontId::proportional(30.0),
+                        bcol,
+                    );
                 }
             }
-            p.text(pos, Align2::CENTER_CENTER, "Suishō", FontId::proportional(30.0), col);
+            p.text(
+                pos,
+                Align2::CENTER_CENTER,
+                "Suishō",
+                FontId::proportional(30.0),
+                col,
+            );
+        }
+    }
+
+    fn retry_play(&mut self, ctx: &egui::Context) {
+        if self.loading.is_some() {
+            return;
+        }
+        if let Some(failure) = self.playback_error.take() {
+            if let Some(req) = failure.retry {
+                self.dispatch_play(
+                    ctx,
+                    req.id,
+                    req.raw_title,
+                    req.channel,
+                    req.known,
+                    req.resume,
+                );
+            }
+        }
+    }
+
+    /// A playback failure is not a transient message: it stays until the user
+    /// retries the same request or dismisses it.
+    fn playback_error_ui(&mut self, ctx: &egui::Context) {
+        let Some(failure) = self.playback_error.clone() else {
+            return;
+        };
+        let mut retry = false;
+        let mut dismiss = false;
+        // Top-centre banner: clear of the transport row, the seek bar, and the
+        // window controls, so it never covers a control it is reporting on.
+        egui::Area::new(Id::unique("playback-error"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 52.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme::PANEL)
+                    .stroke(Stroke::new(1.0, white(0.18)))
+                    .corner_radius(14)
+                    .inner_margin(Margin::symmetric(18, 13))
+                    .show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        ui.label(
+                            RichText::new("Playback failed")
+                                .font(theme::font(13.0, Weight::Semi))
+                                .color(theme::WHITE),
+                        );
+                        ui.label(
+                            RichText::new(&failure.message)
+                                .font(theme::font(12.0, Weight::Regular))
+                                .color(white(0.72)),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if failure.retry.is_some()
+                                && ui
+                                    .button(
+                                        RichText::new("Try again")
+                                            .font(theme::font(12.0, Weight::Semi)),
+                                    )
+                                    .clicked()
+                            {
+                                retry = true;
+                            }
+                            if ui
+                                .button(
+                                    RichText::new("Dismiss")
+                                        .font(theme::font(12.0, Weight::Medium)),
+                                )
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        if retry {
+            self.retry_play(ctx);
+        }
+        if dismiss {
+            self.playback_error = None;
         }
     }
 
@@ -3009,7 +3317,9 @@ impl eframe::App for SuishoApp {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
 
-        let splash_start = *self.splash_start.get_or_insert_with(std::time::Instant::now);
+        let splash_start = *self
+            .splash_start
+            .get_or_insert_with(std::time::Instant::now);
         let splash_t = splash_start.elapsed().as_secs_f64();
         if splash_t < 1.6 {
             let screen = ctx.input(|i| i.viewport_rect());
@@ -3054,7 +3364,17 @@ impl eframe::App for SuishoApp {
                     self.audio.stop();
                     self.clock_base = final_pos;
                     self.clock_started = None;
-                    self.toast(format!("Playback interrupted: {err}"), now);
+                    let retry = self.track.as_ref().map(|t| PlayRequest {
+                        id: t.id.clone(),
+                        raw_title: String::new(),
+                        channel: t.artist.clone(),
+                        known: Some(t.saved()),
+                        resume: Some((final_pos, true)),
+                    });
+                    self.playback_error = Some(PlaybackFailure {
+                        message: format!("Playback interrupted: {err}"),
+                        retry,
+                    });
                 }
             } else if self.repeat {
                 // A stream has no file to replay; re-open it. Cached files are
@@ -3070,7 +3390,19 @@ impl eframe::App for SuishoApp {
                             self.clock_started = Some(std::time::Instant::now());
                             self.seek_hint = 0.0;
                         }
-                        Err(e) => self.toast(format!("Audio error: {e}"), now),
+                        Err(e) => {
+                            let retry = self.track.as_ref().map(|t| PlayRequest {
+                                id: t.id.clone(),
+                                raw_title: String::new(),
+                                channel: t.artist.clone(),
+                                known: Some(t.saved()),
+                                resume: Some((0.0, true)),
+                            });
+                            self.playback_error = Some(PlaybackFailure {
+                                message: format!("Audio error: {e}"),
+                                retry,
+                            });
+                        }
                     }
                 }
             } else if self.auto_advance_blocked_id.as_ref() == finished_id.as_ref() {
@@ -3133,6 +3465,7 @@ impl eframe::App for SuishoApp {
 
         self.settings_ui(&ctx, now);
         self.toast_ui(&ctx, now);
+        self.playback_error_ui(&ctx);
 
         // 20 fps while audio plays (the lyric line follows the clock), slower
         // when only a download is progressing, and near-idle otherwise: a
