@@ -1057,6 +1057,38 @@ fn stream_agent() -> ureq::Agent {
     builder.build().into()
 }
 
+/// A parsed `Content-Range: bytes start-end/total` header. The total is `None`
+/// when the server sent `*`, and `None` for the whole header when it is invalid.
+#[derive(Clone, Copy)]
+struct StreamRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+fn parse_stream_range(value: &str) -> Option<StreamRange> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse::<u64>().ok()?),
+    };
+    // A declared end outside the declared file size is malformed; never let it
+    // become an EOF boundary.
+    if let Some(total) = total {
+        if total == 0 || end >= total {
+            return None;
+        }
+    }
+    Some(StreamRange { start, end, total })
+}
+
 fn prefetch(state: std::sync::Arc<StreamState>) {
     use std::io::Read;
     use std::sync::atomic::Ordering;
@@ -1091,13 +1123,17 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
         }
         // A partial (206) response's Content-Length is only this range, not the
         // whole file; the authoritative total comes from Content-Range. Only a
-        // whole-file (200) response may use Content-Length as the total.
-        let range_total = res
+        // whole-file (200) response may use Content-Length as the total. The
+        // range is validated against the offset we asked for, so a malformed or
+        // unrelated header can never become an EOF boundary.
+        let content_range = res
             .headers()
             .get("content-range")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.rsplit('/').next())
-            .and_then(|s| s.trim().parse::<u64>().ok());
+            .and_then(parse_stream_range)
+            .filter(|r| r.start == pos);
+        let range_total = content_range.and_then(|r| r.total);
+        let declared_end = content_range.map(|r| r.end);
         let total = range_total
             .or_else(|| {
                 if status == 200 {
@@ -1140,11 +1176,33 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
             }
             match reader.read(&mut chunk) {
                 Ok(0) => {
+                    // A 206 body may stop before the range it declared. That is
+                    // not the end of the file: continue from where it stopped.
+                    let known_total = {
+                        let b = state.buf.lock().unwrap();
+                        if b.total_known {
+                            Some(b.total)
+                        } else {
+                            None
+                        }
+                    };
+                    let promised_more =
+                        matches!(status, 206) && declared_end.is_some_and(|end| pos <= end);
+                    if promised_more && known_total.is_none_or(|total| pos < total) {
+                        debug(format_args!(
+                            "{}: range body ended early at {pos}, requesting the rest",
+                            state.id
+                        ));
+                        break;
+                    }
                     {
                         let mut b = state.buf.lock().unwrap();
                         b.complete = true;
-                        if b.total == 0 || !b.total_known {
-                            b.total = b.base + b.bytes.len() as u64;
+                        // Only a whole-file response justifies inferring a
+                        // length from what arrived; a partial response with an
+                        // unknown total must stay unknown.
+                        if status == 200 && !b.total_known {
+                            b.total = pos;
                             b.total_known = true;
                         }
                         state.cv.notify_all();
@@ -1976,6 +2034,23 @@ pub fn require_key(key: Option<&str>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_range_is_validated_before_use() {
+        let valid = parse_stream_range("bytes 0-131071/262144").expect("valid range");
+        assert_eq!(valid.start, 0);
+        assert_eq!(valid.end, 131_071);
+        assert_eq!(valid.total, Some(262_144));
+
+        let unknown_total = parse_stream_range("bytes 131072-262143/*").expect("star total");
+        assert_eq!(unknown_total.total, None);
+
+        // Malformed headers must not become an EOF boundary.
+        assert!(parse_stream_range("bytes 0-131071/100000").is_none());
+        assert!(parse_stream_range("bytes 9-3/100").is_none());
+        assert!(parse_stream_range("bytes 0-9/0").is_none());
+        assert!(parse_stream_range("items 0-9/10").is_none());
+    }
 
     #[test]
     fn lrc_lines_are_timestamped_and_sorted() {

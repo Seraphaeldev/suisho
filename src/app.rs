@@ -258,6 +258,12 @@ pub struct SuishoApp {
     /// The confirmed position before the active seek, restored if it fails
     /// because rodio can report the failed target as the current position.
     seek_fallback: f64,
+    /// A seek target rodio reported even though the seek failed. The backend
+    /// position is not trusted again until it moves away from this value.
+    seek_failed_target: Option<f64>,
+    /// The newest seek requested while another was still in flight. Backend
+    /// seeks run one at a time so they cannot land out of user order.
+    queued_seek: Option<f64>,
     /// Bumped whenever the player is replaced or stopped, so a late seek
     /// completion from an earlier player is ignored.
     playback_generation: u64,
@@ -354,6 +360,8 @@ impl SuishoApp {
             seek_hint: 0.0,
             seek_pending: false,
             seek_fallback: 0.0,
+            seek_failed_target: None,
+            queued_seek: None,
             playback_generation: 0,
             auto_advance_blocked_id: None,
             lyrics_offset: 3.0,
@@ -454,6 +462,8 @@ impl SuishoApp {
                             }
                             self.seek_hint = if start > 0.5 { start } else { 0.0 };
                             self.seek_fallback = self.seek_hint;
+                            self.seek_failed_target = None;
+                            self.queued_seek = None;
                             self.seek_pending = false;
                             self.auto_advance_blocked_id = None;
                             self.clock_base = start.max(0.0);
@@ -531,11 +541,15 @@ impl SuishoApp {
                     self.seek_pending = false;
                     self.seek_hint = position;
                     self.seek_fallback = position;
+                    self.seek_failed_target = None;
                     self.clock_base = position;
                     if !self.audio.is_paused() {
                         self.clock_started = Some(std::time::Instant::now());
                     }
                     self.save_last();
+                    if let Some(next) = self.queued_seek.take() {
+                        self.dispatch_seek(next, ctx);
+                    }
                 }
                 Msg::SeekError {
                     generation,
@@ -548,6 +562,7 @@ impl SuishoApp {
                     // Rodio can report the failed target as the current
                     // position, so recover to the last confirmed position
                     // instead of trusting `audio.position()` here.
+                    self.seek_failed_target = Some(self.seek_hint);
                     self.seek_hint = self.seek_fallback;
                     self.clock_base = self.seek_fallback;
                     self.clock_started = if self.audio.is_paused() {
@@ -556,6 +571,9 @@ impl SuishoApp {
                         Some(std::time::Instant::now())
                     };
                     self.toast(format!("Seek failed: {e}"), now);
+                    if let Some(next) = self.queued_seek.take() {
+                        self.dispatch_seek(next, ctx);
+                    }
                 }
                 Msg::Progress {
                     id,
@@ -751,13 +769,18 @@ impl SuishoApp {
                 // A song that was downloaded before starts instantly, even
                 // offline, so keep that fast path.
                 if let Some((path, len)) = net::cached_audio(&cache, &dl_id) {
-                    let decodable = std::fs::File::open(&path)
+                    let decoded = std::fs::File::open(&path)
                         .ok()
-                        .and_then(|f| rodio::Decoder::try_from(f).ok())
-                        .is_some();
-                    if decodable {
+                        .and_then(|f| rodio::Decoder::try_from(f).ok());
+                    if let Some(decoder) = decoded {
+                        // The decoder knows the cached file's real duration even
+                        // when the caller had no hint, so plain lyrics can still
+                        // be estimated against it.
+                        let decoded_dur = rodio::Source::total_duration(&decoder)
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(0.0);
                         report(len, len, "cached");
-                        return Ok((TrackSource::File(path), duration_hint));
+                        return Ok((TrackSource::File(path), duration_hint.max(decoded_dur)));
                     }
                     let _ = std::fs::remove_file(&path);
                 }
@@ -958,11 +981,24 @@ impl SuishoApp {
         if !self.audio.is_loaded() {
             return;
         }
+        let target = target.max(0.0);
+        // Only one backend seek may be in flight: rodio keeps a single pending
+        // seek slot, so two quick requests could otherwise apply out of order.
+        // A newer request replaces any queued one.
+        if self.seek_pending {
+            self.queued_seek = Some(target);
+            return;
+        }
+        self.dispatch_seek(target, ctx);
+    }
+
+    fn dispatch_seek(&mut self, target: f64, ctx: &egui::Context) {
         let Some(player) = self.audio.player_handle() else {
             return;
         };
         // Show the requested position immediately; it will be corrected on error.
-        self.seek_hint = target.max(0.0);
+        self.seek_failed_target = None;
+        self.seek_hint = target;
         self.seek_fallback = self.confirmed_position();
         self.seek_pending = true;
         self.lyrics_manual_until = 0.0;
@@ -973,7 +1009,7 @@ impl SuishoApp {
             let msg = match crate::audio::seek_player(&player, target) {
                 Ok(()) => Msg::SeekDone {
                     generation,
-                    position: target.max(0.0),
+                    position: target,
                 },
                 Err(e) => Msg::SeekError {
                     generation,
@@ -991,6 +1027,13 @@ impl SuishoApp {
             Some(at) => self.clock_base + at.elapsed().as_secs_f64(),
             None => self.clock_base,
         };
+        // Rodio writes the requested target into its position even when the
+        // seek fails; don't trust a reading that is still sitting on it.
+        if let Some(target) = self.seek_failed_target {
+            if (pos - target).abs() <= 1.0 {
+                return wall;
+            }
+        }
         // Trust backend position when it reports progress; fall back to wall clock
         // only when backend stays at 0 (some streaming sources report no position).
         if pos > 0.05 {
@@ -1032,7 +1075,9 @@ impl SuishoApp {
             return;
         };
         let position = if self.seek_pending {
-            self.confirmed_position()
+            // A seek still in flight may fail and leave the target in the
+            // backend; save the position playing before it instead.
+            self.seek_fallback
         } else {
             self.position()
         };
@@ -1863,7 +1908,7 @@ impl SuishoApp {
 
         let key_ok = self.cfg.key().is_some();
         let label = if key_ok {
-            "API key saved"
+            "API key configured"
         } else {
             "Add API key"
         };
@@ -1872,7 +1917,7 @@ impl SuishoApp {
         let resp = ui
             .interact(chip, Id::unique("key-chip"), Sense::click())
             .on_hover_text(if key_ok {
-                "YouTube Data API key saved — open settings"
+                "YouTube Data API key configured — open settings"
             } else {
                 "Add a YouTube Data API key to search"
             });
@@ -2028,8 +2073,11 @@ impl SuishoApp {
         }
         if resp.changed() {
             // A new query has not run yet: don't keep the previous query's
-            // “No results” copy on screen.
-            self.search.completed = None;
+            // “No results” copy on screen. Trimming means whitespace-only edits
+            // still refer to the same search.
+            if self.search.completed.as_deref() != Some(self.search.query.trim()) {
+                self.search.completed = None;
+            }
         }
         if resp.gained_focus() {
             self.search.error = None;
@@ -2513,7 +2561,7 @@ impl SuishoApp {
     }
 
     fn library_player_card(&mut self, ui: &mut Ui, ctx: &egui::Context, c: Canvas, now: f64) {
-        let card = c.r(952.0, 128.0, 416.0, 560.0);
+        let card = c.r(952.0, 128.0, 416.0, 610.0);
         let p = ui.painter().clone();
         p.rect_filled(card, CornerRadius::same(c.f(28.0) as u8), theme::PANEL);
         theme::outline(&p, card, c.f(28.0), white(0.10), c.f(1.0).max(1.0));
@@ -3254,12 +3302,12 @@ impl SuishoApp {
         }
     }
 
-    /// A retry request for the failure banner. Resume is dropped after a failed
-    /// attempt so a replacement source that rejects a range seek can still play
-    /// from the beginning instead of failing the same way again.
+    /// A retry request for the failure banner. A saved resume offset is dropped
+    /// (the replacement source may reject a range seek) but its play/pause
+    /// intent is kept, so a retried paused restore does not start playing.
     fn failure_retry(&self) -> Option<PlayRequest> {
         self.last_play.clone().map(|mut req| {
-            req.resume = None;
+            req.resume = req.resume.map(|(_, should_play)| (0.0, should_play));
             req
         })
     }
@@ -3389,7 +3437,9 @@ impl eframe::App for SuishoApp {
             .splash_start
             .get_or_insert_with(std::time::Instant::now);
         let splash_t = splash_start.elapsed().as_secs_f64();
-        if splash_t < 1.6 {
+        // The splash is fully transparent at 1.5 s; stop gating the normal UI
+        // at the same time so no frame paints neither.
+        if splash_t < 1.5 {
             let screen = ctx.input(|i| i.viewport_rect());
             #[allow(deprecated)]
             let splash_area_id = egui::Id::new("suisho_splash_area");
@@ -3431,9 +3481,13 @@ impl eframe::App for SuishoApp {
                     let final_pos = self.confirmed_position();
                     self.audio.stop();
                     self.playback_generation = self.playback_generation.wrapping_add(1);
+                    self.seek_pending = false;
+                    self.queued_seek = None;
+                    self.seek_hint = 0.0;
                     self.clock_base = final_pos;
                     self.clock_started = None;
                     self.seek_fallback = final_pos;
+                    self.seek_failed_target = None;
                     let retry = self.track.as_ref().map(|t| PlayRequest {
                         id: t.id.clone(),
                         raw_title: String::new(),
@@ -3446,16 +3500,33 @@ impl eframe::App for SuishoApp {
                         retry,
                     });
                 }
-            } else if self.repeat {
+            } else if self.loading.is_some() {
+                // An explicit request is loading; leave the finished track
+                // unmarked so a failed request can still fall through to the
+                // queue instead of silently dropping the transition.
+            } else if self.repeat && self.auto_advance_blocked_id.as_ref() != finished_id.as_ref() {
                 // A stream has no file to replay; re-open it. Cached files are
                 // replayed in place.
                 if self.audio.is_streaming() {
                     if let Some(track) = self.track.as_ref().map(|t| t.saved()) {
+                        // `dispatch_play` clears the guard for explicit
+                        // requests; restore it around this automatic reopen so
+                        // a failed load is shown once instead of retried every
+                        // frame. A successful load clears it in `Msg::Track`.
+                        self.auto_advance_blocked_id = finished_id.clone();
                         self.play_saved(track, None, &ctx);
+                        self.auto_advance_blocked_id = finished_id.clone();
                     }
                 } else {
                     match self.audio.replay() {
                         Ok(()) => {
+                            // `replay` installs a fresh player at zero; a seek
+                            // still running on the old one must not write into
+                            // the new playback state.
+                            self.playback_generation = self.playback_generation.wrapping_add(1);
+                            self.seek_pending = false;
+                            self.seek_failed_target = None;
+                            self.queued_seek = None;
                             self.clock_base = 0.0;
                             self.clock_started = Some(std::time::Instant::now());
                             self.seek_hint = 0.0;
@@ -3467,10 +3538,13 @@ impl eframe::App for SuishoApp {
                             // replay and replace the banner over and over.
                             self.audio.stop();
                             self.playback_generation = self.playback_generation.wrapping_add(1);
+                            self.seek_pending = false;
+                            self.queued_seek = None;
                             self.clock_base = 0.0;
                             self.clock_started = None;
                             self.seek_hint = 0.0;
                             self.seek_fallback = 0.0;
+                            self.seek_failed_target = None;
                             let retry = self.track.as_ref().map(|t| PlayRequest {
                                 id: t.id.clone(),
                                 raw_title: String::new(),
@@ -3501,9 +3575,13 @@ impl eframe::App for SuishoApp {
                 let final_pos = self.confirmed_position();
                 self.audio.stop();
                 self.playback_generation = self.playback_generation.wrapping_add(1);
+                self.seek_pending = false;
+                self.queued_seek = None;
+                self.seek_hint = 0.0;
                 self.clock_base = final_pos;
                 self.clock_started = None;
                 self.seek_fallback = final_pos;
+                self.seek_failed_target = None;
             }
         }
 
