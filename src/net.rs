@@ -1089,17 +1089,25 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
             state.fail("the audio server ignored a range request".to_owned());
             return;
         }
-        let total = res
+        // A partial (206) response's Content-Length is only this range, not the
+        // whole file; the authoritative total comes from Content-Range. Only a
+        // whole-file (200) response may use Content-Length as the total.
+        let range_total = res
             .headers()
             .get("content-range")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.rsplit('/').next())
-            .and_then(|s| s.trim().parse::<u64>().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let total = range_total
             .or_else(|| {
-                res.headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
+                if status == 200 {
+                    res.headers()
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                } else {
+                    None
+                }
             })
             .unwrap_or(0);
         debug(format_args!(
@@ -1109,7 +1117,9 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
         ));
         {
             let mut b = state.buf.lock().unwrap();
-            if b.total == 0 && total > 0 {
+            // A validated Content-Range total is authoritative and may replace
+            // a prefix length inferred from an earlier unknown-length response.
+            if total > 0 && (!b.total_known || range_total.is_some()) {
                 b.total = total;
                 b.total_known = true;
             }
@@ -1328,9 +1338,14 @@ impl std::io::Read for HttpStream {
 }
 
 impl HttpStream {
-    /// Total size of the remote file in bytes (0 when the server did not say).
+    /// Total size of the remote file in bytes, or 0 when the server did not
+    /// give an authoritative total. A buffered prefix is not a total.
     pub fn byte_len(&self) -> u64 {
-        self.total
+        self.state
+            .buf
+            .lock()
+            .map(|b| if b.total_known { b.total } else { 0 })
+            .unwrap_or(0)
     }
 }
 
@@ -1567,33 +1582,35 @@ pub fn fetch_lyrics(id: &str, track: &str, artist: &str, duration: f64) -> Lyric
     let cache = cache_path("lyrics", &format!("{id}.json"));
     if let Ok(text) = fs::read_to_string(&cache) {
         if let Ok(mut lyrics) = serde_json::from_str::<Lyrics>(&text) {
-            if !lyrics.synced && !lyrics.lines.is_empty() && duration > 1.0 {
-                let n = lyrics.lines.len() as f64;
-                let step = duration / n;
-                for (i, line) in lyrics.lines.iter_mut().enumerate() {
-                    line.at = Some((i as f64 * step).min(duration));
-                }
-                lyrics.synced = true;
-            }
+            // Plain lyrics are cached without timestamps so a different
+            // playback duration can estimate them fresh.
+            estimate_plain_timing(&mut lyrics, duration);
             return lyrics;
         }
     }
 
     let mut lyrics = lookup_lyrics(track, artist, duration);
-    // If only plain lyrics are available, estimate timing so the panel can follow
-    // playback instead of staying static.
-    if !lyrics.synced && !lyrics.lines.is_empty() && duration > 1.0 {
-        let n = lyrics.lines.len() as f64;
-        let step = duration / n;
-        for (i, line) in lyrics.lines.iter_mut().enumerate() {
-            line.at = Some((i as f64 * step).min(duration));
-        }
-        lyrics.synced = true;
-    }
+    // Cache the provider result before estimating: the estimate depends on this
+    // playback's duration and must not be frozen into the cache.
     if let Ok(text) = serde_json::to_string(&lyrics) {
         write_cache(&cache, text.as_bytes());
     }
+    estimate_plain_timing(&mut lyrics, duration);
     lyrics
+}
+
+/// If only plain lyrics are available, estimate timing so the panel can follow
+/// playback instead of staying static. Genuine LRC timestamps are preserved.
+fn estimate_plain_timing(lyrics: &mut Lyrics, duration: f64) {
+    if lyrics.synced || lyrics.lines.is_empty() || duration <= 1.0 {
+        return;
+    }
+    let n = lyrics.lines.len() as f64;
+    let step = duration / n;
+    for (i, line) in lyrics.lines.iter_mut().enumerate() {
+        line.at = Some((i as f64 * step).min(duration));
+    }
+    lyrics.synced = true;
 }
 
 fn lookup_lyrics(track: &str, artist: &str, duration: f64) -> Lyrics {

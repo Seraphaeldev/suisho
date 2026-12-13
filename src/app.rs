@@ -159,9 +159,13 @@ enum Msg {
         bytes: Option<Vec<u8>>,
     },
     SeekDone {
+        generation: u64,
         position: f64,
     },
-    SeekError(String),
+    SeekError {
+        generation: u64,
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +245,9 @@ pub struct SuishoApp {
 
     history: Vec<SavedTrack>,
     restore_pending: Option<PlaybackState>,
+    /// True while the saved session is being restored but has not loaded yet.
+    /// Exit must not overwrite that saved session with a placeholder track.
+    restore_in_flight: bool,
     last_persist: f64,
     /// A restored position that rodio has not reported yet because the sink is
     /// paused. Displayed (and persisted) until playback actually reaches it.
@@ -248,6 +255,12 @@ pub struct SuishoApp {
     /// A seek dispatched to the audio worker; the displayed position follows
     /// `seek_hint` until the worker reports success or failure.
     seek_pending: bool,
+    /// The confirmed position before the active seek, restored if it fails
+    /// because rodio can report the failed target as the current position.
+    seek_fallback: f64,
+    /// Bumped whenever the player is replaced or stopped, so a late seek
+    /// completion from an earlier player is ignored.
+    playback_generation: u64,
     /// The track id whose natural end already triggered a failed auto-advance,
     /// so we don't retry the same transition on every frame.
     auto_advance_blocked_id: Option<String>,
@@ -294,6 +307,7 @@ impl SuishoApp {
         } else {
             View::Library
         };
+        let restore_in_flight = restore_pending.is_some();
 
         Self {
             audio: AudioEngine::new(cfg.volume),
@@ -335,9 +349,12 @@ impl SuishoApp {
             lyrics_visible: true,
             history: Vec::new(),
             restore_pending,
+            restore_in_flight,
             last_persist: -100.0,
             seek_hint: 0.0,
             seek_pending: false,
+            seek_fallback: 0.0,
+            playback_generation: 0,
             auto_advance_blocked_id: None,
             lyrics_offset: 3.0,
             lyrics_manual_until: 0.0,
@@ -420,6 +437,11 @@ impl SuishoApp {
                     };
                     match loaded {
                         Ok(()) => {
+                            // A new player invalidates any seek still running on
+                            // the previous one, and means a saved session has
+                            // been replaced (or restored) successfully.
+                            self.playback_generation = self.playback_generation.wrapping_add(1);
+                            self.restore_in_flight = false;
                             // Commit the new track only after audio is actually ready.
                             if let Some(prev) = &self.track {
                                 if prev.id != id {
@@ -431,6 +453,7 @@ impl SuishoApp {
                                 }
                             }
                             self.seek_hint = if start > 0.5 { start } else { 0.0 };
+                            self.seek_fallback = self.seek_hint;
                             self.seek_pending = false;
                             self.auto_advance_blocked_id = None;
                             self.clock_base = start.max(0.0);
@@ -471,7 +494,7 @@ impl SuishoApp {
                             // and keep the failure visible until it is handled.
                             self.playback_error = Some(PlaybackFailure {
                                 message: format!("Audio error: {e}"),
-                                retry: self.last_play.clone(),
+                                retry: self.failure_retry(),
                             });
                         }
                     }
@@ -495,31 +518,43 @@ impl SuishoApp {
                     self.loading_status.clear();
                     self.playback_error = Some(PlaybackFailure {
                         message: e,
-                        retry: self.last_play.clone(),
+                        retry: self.failure_retry(),
                     });
                 }
-                Msg::SeekDone { position } => {
+                Msg::SeekDone {
+                    generation,
+                    position,
+                } => {
+                    if generation != self.playback_generation {
+                        continue;
+                    }
                     self.seek_pending = false;
                     self.seek_hint = position;
+                    self.seek_fallback = position;
                     self.clock_base = position;
                     if !self.audio.is_paused() {
                         self.clock_started = Some(std::time::Instant::now());
                     }
                     self.save_last();
                 }
-                Msg::SeekError(e) => {
-                    self.seek_pending = false;
-                    // Keep the real playback position; don't persist the failed target.
-                    self.seek_hint = 0.0;
-                    let base = self.audio.position();
-                    if base > 0.05 {
-                        self.clock_base = base;
-                        if !self.audio.is_paused() {
-                            self.clock_started = Some(std::time::Instant::now());
-                        }
-                    } else {
-                        // Backend position unknown; keep existing clock as-is.
+                Msg::SeekError {
+                    generation,
+                    message: e,
+                } => {
+                    if generation != self.playback_generation {
+                        continue;
                     }
+                    self.seek_pending = false;
+                    // Rodio can report the failed target as the current
+                    // position, so recover to the last confirmed position
+                    // instead of trusting `audio.position()` here.
+                    self.seek_hint = self.seek_fallback;
+                    self.clock_base = self.seek_fallback;
+                    self.clock_started = if self.audio.is_paused() {
+                        None
+                    } else {
+                        Some(std::time::Instant::now())
+                    };
                     self.toast(format!("Seek failed: {e}"), now);
                 }
                 Msg::Progress {
@@ -730,11 +765,16 @@ impl SuishoApp {
                     net::open_stream(&dl_id, duration_hint, |stage| report(0, 0, stage))?;
                 let stream_error = http.error_handle();
                 let total = http.byte_len();
-                let decoder = rodio::Decoder::builder()
+                let mut builder = rodio::Decoder::builder()
                     .with_data(http)
-                    .with_byte_len(total)
                     .with_hint("m4a")
-                    .with_coarse_seek(true)
+                    .with_coarse_seek(true);
+                // Only give rodio a total the server actually stated; a
+                // buffered prefix must not be treated as the exact file size.
+                if total > 0 {
+                    builder = builder.with_byte_len(total);
+                }
+                let decoder = builder
                     .build()
                     .map_err(|e| anyhow::anyhow!("decode audio stream: {e}"))?;
                 let decoded = rodio::Source::total_duration(&decoder)
@@ -923,16 +963,22 @@ impl SuishoApp {
         };
         // Show the requested position immediately; it will be corrected on error.
         self.seek_hint = target.max(0.0);
+        self.seek_fallback = self.confirmed_position();
         self.seek_pending = true;
         self.lyrics_manual_until = 0.0;
+        let generation = self.playback_generation;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let msg = match crate::audio::seek_player(&player, target) {
                 Ok(()) => Msg::SeekDone {
+                    generation,
                     position: target.max(0.0),
                 },
-                Err(e) => Msg::SeekError(format!("{e:#}")),
+                Err(e) => Msg::SeekError {
+                    generation,
+                    message: format!("{e:#}"),
+                },
             };
             let _ = tx.send(msg);
             ctx.request_repaint();
@@ -1129,6 +1175,18 @@ impl SuishoApp {
             ));
         }
         if g.has_focus() {
+            // Arrow keys resize the window instead of moving focus away; Tab
+            // still leaves the grip.
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    g.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
             let delta = ui.input(|i| {
                 let mut delta = Vec2::ZERO;
                 if i.key_pressed(egui::Key::ArrowRight) {
@@ -1667,7 +1725,7 @@ impl SuishoApp {
                 panel.center() + Vec2::new(0.0, c.f(22.0)),
                 Align2::CENTER_CENTER,
                 if self.track.is_some() {
-                    "No lyrics for this track on LRCLIB."
+                    "No lyrics to show for this track."
                 } else {
                     "Search a song and Suisho will look it up on LRCLIB."
                 },
@@ -3196,6 +3254,16 @@ impl SuishoApp {
         }
     }
 
+    /// A retry request for the failure banner. Resume is dropped after a failed
+    /// attempt so a replacement source that rejects a range seek can still play
+    /// from the beginning instead of failing the same way again.
+    fn failure_retry(&self) -> Option<PlayRequest> {
+        self.last_play.clone().map(|mut req| {
+            req.resume = None;
+            req
+        })
+    }
+
     fn retry_play(&mut self, ctx: &egui::Context) {
         if self.loading.is_some() {
             return;
@@ -3362,8 +3430,10 @@ impl eframe::App for SuishoApp {
                     self.auto_advance_blocked_id = finished_id;
                     let final_pos = self.confirmed_position();
                     self.audio.stop();
+                    self.playback_generation = self.playback_generation.wrapping_add(1);
                     self.clock_base = final_pos;
                     self.clock_started = None;
+                    self.seek_fallback = final_pos;
                     let retry = self.track.as_ref().map(|t| PlayRequest {
                         id: t.id.clone(),
                         raw_title: String::new(),
@@ -3389,8 +3459,18 @@ impl eframe::App for SuishoApp {
                             self.clock_base = 0.0;
                             self.clock_started = Some(std::time::Instant::now());
                             self.seek_hint = 0.0;
+                            self.seek_fallback = 0.0;
                         }
                         Err(e) => {
+                            // The finished player cannot be re-opened; stop it
+                            // so the next frame does not retry the same failed
+                            // replay and replace the banner over and over.
+                            self.audio.stop();
+                            self.playback_generation = self.playback_generation.wrapping_add(1);
+                            self.clock_base = 0.0;
+                            self.clock_started = None;
+                            self.seek_hint = 0.0;
+                            self.seek_fallback = 0.0;
                             let retry = self.track.as_ref().map(|t| PlayRequest {
                                 id: t.id.clone(),
                                 raw_title: String::new(),
@@ -3411,14 +3491,19 @@ impl eframe::App for SuishoApp {
             } else if let Some(v) = self.next_video() {
                 let from = finished_id.clone();
                 // Mark as handled before attempting; if resolution fails, PlayError
-                // must not trigger an endless retry loop.
-                self.auto_advance_blocked_id = from;
+                // must not trigger an endless retry loop. `dispatch_play` clears
+                // the guard for explicit requests, so restore it for this
+                // automatic one; a successful load clears it again.
+                self.auto_advance_blocked_id = from.clone();
                 self.start_play(v, &ctx);
+                self.auto_advance_blocked_id = from;
             } else {
                 let final_pos = self.confirmed_position();
                 self.audio.stop();
+                self.playback_generation = self.playback_generation.wrapping_add(1);
                 self.clock_base = final_pos;
                 self.clock_started = None;
+                self.seek_fallback = final_pos;
             }
         }
 
@@ -3486,8 +3571,9 @@ impl eframe::App for SuishoApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Persist exactly where the user left off, even if the periodic save
         // has not fired yet. Don't overwrite a saved session that was never
-        // restored (e.g. the app was closed during the startup splash).
-        if self.restore_pending.is_none() {
+        // restored (e.g. the app was closed during the startup splash) or is
+        // still loading behind a placeholder track.
+        if self.restore_pending.is_none() && !self.restore_in_flight {
             self.save_last();
         }
     }
