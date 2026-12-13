@@ -1132,6 +1132,12 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
             .and_then(|v| v.to_str().ok())
             .and_then(parse_stream_range)
             .filter(|r| r.start == pos);
+        // A 206 for another offset would be appended at the wrong position;
+        // refuse it rather than feeding the decoder mismatched bytes.
+        if status == 206 && content_range.is_none() {
+            state.fail("the audio server returned a mismatched range".to_owned());
+            return;
+        }
         let range_total = content_range.and_then(|r| r.total);
         let declared_end = content_range.map(|r| r.end);
         let total = range_total
@@ -1186,9 +1192,12 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                             None
                         }
                     };
-                    let promised_more =
+                    // A body may end before both its declared range and the
+                    // file boundary. Fetch the rest instead of reporting EOF.
+                    let range_incomplete =
                         matches!(status, 206) && declared_end.is_some_and(|end| pos <= end);
-                    if promised_more && known_total.is_none_or(|total| pos < total) {
+                    let file_incomplete = known_total.is_some_and(|total| pos < total);
+                    if range_incomplete || file_incomplete {
                         debug(format_args!(
                             "{}: range body ended early at {pos}, requesting the rest",
                             state.id

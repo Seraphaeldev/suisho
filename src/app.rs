@@ -164,6 +164,7 @@ enum Msg {
     },
     SeekError {
         generation: u64,
+        target: f64,
         message: String,
     },
 }
@@ -553,6 +554,7 @@ impl SuishoApp {
                 }
                 Msg::SeekError {
                     generation,
+                    target,
                     message: e,
                 } => {
                     if generation != self.playback_generation {
@@ -562,7 +564,7 @@ impl SuishoApp {
                     // Rodio can report the failed target as the current
                     // position, so recover to the last confirmed position
                     // instead of trusting `audio.position()` here.
-                    self.seek_failed_target = Some(self.seek_hint);
+                    self.seek_failed_target = Some(target);
                     self.seek_hint = self.seek_fallback;
                     self.clock_base = self.seek_fallback;
                     self.clock_started = if self.audio.is_paused() {
@@ -996,10 +998,12 @@ impl SuishoApp {
         let Some(player) = self.audio.player_handle() else {
             return;
         };
-        // Show the requested position immediately; it will be corrected on error.
-        self.seek_failed_target = None;
+        // Capture the position before clearing the failed-target marker: if a
+        // previous seek failed, rodio may still report its target, and the
+        // fallback must not be that value.
         self.seek_hint = target;
         self.seek_fallback = self.confirmed_position();
+        self.seek_failed_target = None;
         self.seek_pending = true;
         self.lyrics_manual_until = 0.0;
         let generation = self.playback_generation;
@@ -1013,6 +1017,7 @@ impl SuishoApp {
                 },
                 Err(e) => Msg::SeekError {
                     generation,
+                    target,
                     message: format!("{e:#}"),
                 },
             };
