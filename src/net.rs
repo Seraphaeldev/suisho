@@ -1113,6 +1113,29 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
             }
         };
         let status = res.status().as_u16();
+        if status == 416 && pos > 0 {
+            // A continuation probe past EOF means the bytes we have are complete.
+            let mut b = state.buf.lock().unwrap();
+            b.complete = true;
+            if !b.total_known {
+                b.total = pos;
+                b.total_known = true;
+            }
+            state.cv.notify_all();
+            drop(b);
+            loop {
+                if state.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(at) = state.take_seek() {
+                    state.clear_at(at);
+                    pos = at;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            continue;
+        }
         if !(200..300).contains(&status) {
             state.fail(format!("audio stream failed (HTTP {status})"));
             return;
@@ -1197,7 +1220,12 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                     let range_incomplete =
                         matches!(status, 206) && declared_end.is_some_and(|end| pos <= end);
                     let file_incomplete = known_total.is_some_and(|total| pos < total);
-                    if range_incomplete || file_incomplete {
+                    // An unknown-total 206 that fully consumed its declared range
+                    // may still have more bytes past that range.
+                    let range_exhausted_unknown = matches!(status, 206)
+                        && known_total.is_none()
+                        && declared_end.is_some_and(|end| pos > end);
+                    if range_incomplete || file_incomplete || range_exhausted_unknown {
                         if !read_any {
                             state.fail(
                                 "the audio server returned an empty range response".to_owned(),

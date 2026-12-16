@@ -796,8 +796,11 @@ impl SuishoApp {
                     .with_coarse_seek(true);
                 // Only give rodio a total the server actually stated; a
                 // buffered prefix must not be treated as the exact file size.
+                // Keep seeking enabled even when the total is unknown.
                 if total > 0 {
                     builder = builder.with_byte_len(total);
+                } else {
+                    builder = builder.with_seekable(true);
                 }
                 let decoder = builder
                     .build()
