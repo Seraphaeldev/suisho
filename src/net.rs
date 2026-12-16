@@ -1198,6 +1198,12 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                         matches!(status, 206) && declared_end.is_some_and(|end| pos <= end);
                     let file_incomplete = known_total.is_some_and(|total| pos < total);
                     if range_incomplete || file_incomplete {
+                        if !read_any {
+                            state.fail(
+                                "the audio server returned an empty range response".to_owned(),
+                            );
+                            return;
+                        }
                         debug(format_args!(
                             "{}: range body ended early at {pos}, requesting the rest",
                             state.id
