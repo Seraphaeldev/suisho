@@ -1163,10 +1163,10 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
             let unknown_end_probe = !b.total_known;
             if at_end || unknown_end_probe {
                 b.complete = true;
-                if !b.total_known {
-                    b.total = pos;
-                    b.total_known = true;
-                }
+                // A bare 416 only rejects this offset; it does not reveal the
+                // real file size, so never publish the requested byte as an
+                // authoritative total. A numeric Content-Range above was
+                // already applied when present.
                 state.cv.notify_all();
                 drop(b);
                 loop {
@@ -1522,6 +1522,20 @@ impl std::io::Read for HttpStream {
                     .wait_timeout(b, Duration::from_millis(250))
                     .unwrap();
                 b = next;
+                if self.state.stop.load(Ordering::SeqCst) {
+                    return Ok(0);
+                }
+                // The wake may mean data, EOF, or a worker error arrived. Let
+                // the loop top handle those instead of publishing a stall over
+                // bytes that are already available.
+                let end_now = b.base + b.bytes.len() as u64;
+                if b.error.is_some()
+                    || b.complete
+                    || self.state.sparse_covers(self.pos)
+                    || (self.pos >= b.base && self.pos < end_now)
+                {
+                    continue;
+                }
                 if started.elapsed() > Duration::from_secs(40) {
                     // The decoder ends the source on this timeout. Publish it
                     // too so the app reports an interruption with a retry
@@ -1542,6 +1556,17 @@ impl std::io::Read for HttpStream {
                 .wait_timeout(b, Duration::from_millis(250))
                 .unwrap();
             b = next;
+            if self.state.stop.load(Ordering::SeqCst) {
+                return Ok(0);
+            }
+            let end_now = b.base + b.bytes.len() as u64;
+            if b.error.is_some()
+                || b.complete
+                || self.state.sparse_covers(self.pos)
+                || (self.pos >= b.base && self.pos < end_now)
+            {
+                continue;
+            }
             if started.elapsed() > Duration::from_secs(40) {
                 drop(b);
                 self.state.fail("audio stream stalled".to_owned());
@@ -1549,9 +1574,6 @@ impl std::io::Read for HttpStream {
                     std::io::ErrorKind::TimedOut,
                     "audio stream stalled",
                 ));
-            }
-            if self.state.stop.load(Ordering::SeqCst) {
-                return Ok(0);
             }
         }
     }
@@ -1585,11 +1607,12 @@ impl std::io::Seek for HttpStream {
         // An unknown total is only the buffered prefix, not the file size.
         // Clamping to it would silently turn a seek into a fragment past the
         // prefix into a seek to the end of what we already downloaded. Only
-        // a server-stated total is a real upper bound.
+        // a server-stated total is a real upper bound. `u64::MAX` is the
+        // worker's "no seek queued" sentinel and is never a valid target.
         let upper = if authoritative {
             total as i128
         } else {
-            u64::MAX as i128
+            (u64::MAX - 1) as i128
         };
         let target = target.clamp(0, upper) as u64;
         if let Some(e) = &b.error {

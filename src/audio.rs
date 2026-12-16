@@ -42,12 +42,12 @@ impl AudioEngine {
 
     /// Replace the current track with the file at `path`.
     pub fn load(&mut self, path: &Path, duration: f64) -> Result<()> {
-        self.load_at(path, duration, 0.0, true)
+        self.load_at(path, duration, true)
     }
 
-    /// Load `path`, seek to `start` seconds, then either play or stay paused.
-    /// Used to restore the last track exactly where the user left it.
-    pub fn load_at(&mut self, path: &Path, duration: f64, start: f64, play: bool) -> Result<()> {
+    /// Load `path` and either play or stay paused. Resume seeks are dispatched
+    /// separately on a worker thread so a slow HTTP seek never blocks the UI.
+    pub fn load_at(&mut self, path: &Path, duration: f64, play: bool) -> Result<()> {
         self.ensure_stream()?;
         let stream = self.stream.as_ref().expect("stream just ensured");
         let player = Arc::new(Player::connect_new(stream.mixer()));
@@ -60,13 +60,12 @@ impl AudioEngine {
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
         player.set_volume(self.volume);
-        player.append(source);
-        if start > 0.5 {
-            seek_player(&player, start)?;
-        }
         if !play {
+            // Pause before appending so nothing from offset zero is rendered
+            // while an initial resume seek runs off the UI thread.
             player.pause();
         }
+        player.append(source);
         self.player = Some(player);
         self.duration = duration.max(decoded).max(0.0);
         self.last = Some((path.to_path_buf(), self.duration));
@@ -76,12 +75,12 @@ impl AudioEngine {
     }
 
     /// Start playback from an already-built source: a decoded file, or a
-    /// network stream that keeps buffering while the song plays.
+    /// network stream that keeps buffering while the song plays. Resume seeks
+    /// are dispatched separately on a worker thread.
     pub fn load_source<S>(
         &mut self,
         source: S,
         duration: f64,
-        start: f64,
         play: bool,
         stream_error: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     ) -> Result<()>
@@ -96,13 +95,10 @@ impl AudioEngine {
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
         player.set_volume(self.volume);
-        player.append(source);
-        if start > 0.5 {
-            seek_player(&player, start)?;
-        }
         if !play {
             player.pause();
         }
+        player.append(source);
         self.player = Some(player);
         self.duration = duration.max(decoded).max(0.0);
         self.last = None;
@@ -142,6 +138,13 @@ impl AudioEngine {
 
     pub fn is_loaded(&self) -> bool {
         self.player.is_some()
+    }
+
+    /// True when a seek can actually move playback: rodio no-ops `try_seek`
+    /// on a player whose source has already ended. A paused player with a
+    /// source is still seekable, so this checks the queue, not the play state.
+    pub fn has_source(&self) -> bool {
+        self.player.as_ref().map(|p| p.len() > 0).unwrap_or(false)
     }
 
     pub fn position(&self) -> f64 {
