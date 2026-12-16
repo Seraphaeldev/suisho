@@ -266,6 +266,9 @@ pub struct SuishoApp {
     /// The newest seek requested while another was still in flight. Backend
     /// seeks run one at a time so they cannot land out of user order.
     queued_seek: Option<f64>,
+    /// Last target sent to the backend, kept separate from the drag preview so
+    /// repeated keyboard steps build on it even if the backend reports late.
+    active_seek_target: Option<f64>,
     /// Bumped whenever the player is replaced or stopped, so a late seek
     /// completion from an earlier player is ignored.
     playback_generation: u64,
@@ -364,6 +367,7 @@ impl SuishoApp {
             seek_fallback: 0.0,
             seek_failed_target: None,
             queued_seek: None,
+            active_seek_target: None,
             playback_generation: 0,
             auto_advance_blocked_id: None,
             lyrics_offset: 3.0,
@@ -466,6 +470,7 @@ impl SuishoApp {
                             self.seek_fallback = self.seek_hint;
                             self.seek_failed_target = None;
                             self.queued_seek = None;
+                            self.active_seek_target = None;
                             self.seek_pending = false;
                             self.auto_advance_blocked_id = None;
                             self.clock_base = start.max(0.0);
@@ -791,19 +796,18 @@ impl SuishoApp {
                     net::open_stream(&dl_id, duration_hint, |stage| report(0, 0, stage))?;
                 let stream_error = http.error_handle();
                 let total = http.byte_len();
-                let mut builder = rodio::Decoder::builder()
+                if total == 0 {
+                    // Symphonia's MP4 reader treats a seekable source with no
+                    // byte length as a fatal init error, which Rodio turns into
+                    // a panic. A buffered prefix is not a length. Let the full
+                    // download fallback below provide a seekable local file.
+                    anyhow::bail!("the audio stream did not report its length");
+                }
+                let decoder = rodio::Decoder::builder()
                     .with_data(http)
                     .with_hint("m4a")
-                    .with_coarse_seek(true);
-                // Only give rodio a total the server actually stated; a
-                // buffered prefix must not be treated as the exact file size.
-                // Keep seeking enabled even when the total is unknown.
-                if total > 0 {
-                    builder = builder.with_byte_len(total);
-                } else {
-                    builder = builder.with_seekable(true);
-                }
-                let decoder = builder
+                    .with_coarse_seek(true)
+                    .with_byte_len(total)
                     .build()
                     .map_err(|e| anyhow::anyhow!("decode audio stream: {e}"))?;
                 let decoded = rodio::Source::total_duration(&decoder)
@@ -836,7 +840,17 @@ impl SuishoApp {
                 net::download_audio(&cache, &dl_id, duration_hint, |done, total, stage| {
                     report(done, total, stage)
                 })
-                .map(|(path, duration)| (TrackSource::File(path), duration))
+                .map(|(path, duration)| {
+                    // The downloader may have no duration from yt-dlp. Probe the
+                    // file so plain lyrics still get estimated against it.
+                    let decoded = std::fs::File::open(&path)
+                        .ok()
+                        .and_then(|f| rodio::Decoder::try_from(f).ok())
+                        .and_then(|d| rodio::Source::total_duration(&d))
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    (TrackSource::File(path), duration.max(decoded))
+                })
                 .map_err(|e| anyhow::anyhow!("{stream_err:#}; full download also failed: {e:#}"))
             });
 
@@ -1006,6 +1020,7 @@ impl SuishoApp {
         // previous seek failed, rodio may still report its target, and the
         // fallback must not be that value.
         self.seek_hint = target;
+        self.active_seek_target = Some(target);
         self.seek_fallback = self.confirmed_position();
         self.seek_failed_target = None;
         self.seek_pending = true;
@@ -1258,6 +1273,9 @@ impl SuishoApp {
                 delta
             });
             if delta != Vec2::ZERO {
+                // The filter above only takes effect from the next frame, so
+                // cancel navigation now or the same arrow also moves focus.
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
                 let size = ctx.content_rect().size() + delta;
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
                     size.max(Vec2::new(MIN_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1])),
@@ -1493,9 +1511,11 @@ impl SuishoApp {
                 d
             });
             if step != 0.0 && duration > 0.0 && self.audio.is_loaded() {
-                let base = self
-                    .queued_seek
-                    .unwrap_or_else(|| self.confirmed_position());
+                let confirmed = self.confirmed_position();
+                let active = self
+                    .active_seek_target
+                    .filter(|t| self.seek_pending || (confirmed - *t).abs() <= 1.0);
+                let base = self.queued_seek.or(active).unwrap_or(confirmed);
                 let target = (base + step).clamp(0.0, duration);
                 self.seek_to(target, &ctx);
             }
@@ -3444,6 +3464,7 @@ impl eframe::App for SuishoApp {
                     self.playback_generation = self.playback_generation.wrapping_add(1);
                     self.seek_pending = false;
                     self.queued_seek = None;
+                    self.active_seek_target = None;
                     self.seek_hint = 0.0;
                     self.clock_base = final_pos;
                     self.clock_started = None;
@@ -3465,6 +3486,10 @@ impl eframe::App for SuishoApp {
                 // An explicit request is loading; leave the finished track
                 // unmarked so a failed request can still fall through to the
                 // queue instead of silently dropping the transition.
+            } else if self.playback_error.is_some() {
+                // A failed explicit request stays on screen until retried or
+                // dismissed. Starting the next track here would call
+                // `dispatch_play`, clearing the banner before it was ever seen.
             } else if self.repeat && self.auto_advance_blocked_id.as_ref() != finished_id.as_ref() {
                 // A stream has no file to replay; re-open it. Cached files are
                 // replayed in place.
@@ -3488,6 +3513,7 @@ impl eframe::App for SuishoApp {
                             self.seek_pending = false;
                             self.seek_failed_target = None;
                             self.queued_seek = None;
+                            self.active_seek_target = None;
                             self.clock_base = 0.0;
                             self.clock_started = Some(std::time::Instant::now());
                             self.seek_hint = 0.0;
@@ -3501,6 +3527,7 @@ impl eframe::App for SuishoApp {
                             self.playback_generation = self.playback_generation.wrapping_add(1);
                             self.seek_pending = false;
                             self.queued_seek = None;
+                            self.active_seek_target = None;
                             self.clock_base = 0.0;
                             self.clock_started = None;
                             self.seek_hint = 0.0;
@@ -3538,6 +3565,7 @@ impl eframe::App for SuishoApp {
                 self.playback_generation = self.playback_generation.wrapping_add(1);
                 self.seek_pending = false;
                 self.queued_seek = None;
+                self.active_seek_target = None;
                 self.seek_hint = 0.0;
                 self.clock_base = final_pos;
                 self.clock_started = None;

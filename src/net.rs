@@ -1233,6 +1233,19 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
         ));
         {
             let mut b = state.buf.lock().unwrap();
+            // A resumed range may use `*` for its total, but it still must not
+            // reach past a length the server already stated for this stream.
+            if b.total_known {
+                if let Some(end) = declared_end {
+                    if end >= b.total {
+                        drop(b);
+                        state.fail(
+                            "the audio server returned a range past the known length".to_owned(),
+                        );
+                        return;
+                    }
+                }
+            }
             // A validated Content-Range total is authoritative and may replace
             // a prefix length inferred from an earlier unknown-length response.
             if let Some(rt) = range_total {
@@ -1510,6 +1523,12 @@ impl std::io::Read for HttpStream {
                     .unwrap();
                 b = next;
                 if started.elapsed() > Duration::from_secs(40) {
+                    // The decoder ends the source on this timeout. Publish it
+                    // too so the app reports an interruption with a retry
+                    // instead of treating it as a natural track end while the
+                    // worker is still retrying the body.
+                    drop(b);
+                    self.state.fail("audio stream stalled".to_owned());
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "audio stream stalled",
@@ -1524,6 +1543,8 @@ impl std::io::Read for HttpStream {
                 .unwrap();
             b = next;
             if started.elapsed() > Duration::from_secs(40) {
+                drop(b);
+                self.state.fail("audio stream stalled".to_owned());
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "audio stream stalled",
@@ -2318,9 +2339,13 @@ mod tests {
                 .join("lyrics")
                 .join(format!("{id}.json")),
         );
+        // `fetch_lyrics` estimates timing for plain-only results, so assert
+        // provider sync on the raw lookup before that estimation runs.
+        let provider = lookup_lyrics("Creep", "Radiohead", 238.0);
+        assert!(!provider.lines.is_empty(), "LRCLIB returned no lyrics");
+        assert!(provider.synced, "expected time-synced lyrics from LRCLIB");
         let lyrics = fetch_lyrics(id, "Creep", "Radiohead", 238.0);
         assert!(!lyrics.lines.is_empty(), "LRCLIB returned no lyrics");
-        assert!(lyrics.synced, "expected time-synced lyrics");
         eprintln!("{} lyric lines", lyrics.lines.len());
     }
 
