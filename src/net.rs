@@ -1135,8 +1135,29 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
         let res = match res {
             Ok(r) => r,
             Err(e) => {
-                state.fail(format!("stream request failed: {e}"));
-                return;
+                // A reconnect while resuming can fail before headers arrive.
+                // Give it the same bounded retry as a dropped body, keeping
+                // the offset and the bytes already buffered. Invalid range
+                // responses are rejected below, never retried as transport.
+                if pos == 0 || stalled_retries >= MAX_STALLED_RETRIES {
+                    state.fail(format!("stream request failed: {e}"));
+                    return;
+                }
+                stalled_retries += 1;
+                debug(format_args!(
+                    "{}: reconnect from {pos} failed ({e}), retrying",
+                    state.id
+                ));
+                let paused = std::time::Instant::now();
+                while paused.elapsed() < Duration::from_millis(100 * u64::from(stalled_retries)) {
+                    if state.stop.load(Ordering::SeqCst)
+                        || state.seek_to.load(Ordering::SeqCst) != u64::MAX
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                continue;
             }
         };
         let status = res.status().as_u16();
@@ -1619,7 +1640,10 @@ impl std::io::Seek for HttpStream {
             return Err(std::io::Error::other(e.clone()));
         }
         let end = b.base + b.bytes.len() as u64;
-        if target >= b.base && target <= end {
+        // `clear_at` empties the window and sets its base to the requested
+        // offset. Without a strict upper bound, that empty window would report
+        // a successful seek before any of the new bytes have arrived.
+        if target >= b.base && target < end {
             self.pos = target;
             self.state
                 .read_pos
@@ -1662,7 +1686,7 @@ impl std::io::Seek for HttpStream {
                 return Err(std::io::Error::other(e.clone()));
             }
             let end = b.base + b.bytes.len() as u64;
-            if self.state.sparse_covers(target) || (target >= b.base && target <= end) {
+            if self.state.sparse_covers(target) || (target >= b.base && target < end) {
                 break;
             }
             // Only a known file length lets an unfinished window serve as an
@@ -2369,6 +2393,10 @@ mod tests {
         assert!(provider.synced, "expected time-synced lyrics from LRCLIB");
         let lyrics = fetch_lyrics(id, "Creep", "Radiohead", 238.0);
         assert!(!lyrics.lines.is_empty(), "LRCLIB returned no lyrics");
+        assert!(
+            lyrics.synced,
+            "expected followable timing from fetch_lyrics"
+        );
         eprintln!("{} lyric lines", lyrics.lines.len());
     }
 
