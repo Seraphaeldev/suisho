@@ -620,7 +620,10 @@ fn resolve_audio_url_with(
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let value = value.trim();
-    let value = value.strip_prefix("bytes ")?;
+    let value = value
+        .get(..6)
+        .filter(|u| u.eq_ignore_ascii_case("bytes "))
+        .and_then(|_| value.get(6..))?;
     let (range, total) = value.split_once('/')?;
     let total = total.trim().parse::<u64>().ok()?;
     let (start, end) = range.split_once('-')?;
@@ -1067,7 +1070,11 @@ struct StreamRange {
 }
 
 fn parse_stream_range(value: &str) -> Option<StreamRange> {
-    let rest = value.trim().strip_prefix("bytes ")?;
+    let value = value.trim();
+    let rest = value
+        .get(..6)
+        .filter(|u| u.eq_ignore_ascii_case("bytes "))
+        .and_then(|_| value.get(6..))?;
     let (range, total) = rest.split_once('/')?;
     let (start, end) = range.split_once('-')?;
     let start: u64 = start.trim().parse().ok()?;
@@ -1089,14 +1096,34 @@ fn parse_stream_range(value: &str) -> Option<StreamRange> {
     Some(StreamRange { start, end, total })
 }
 
+fn parse_unsatisfied_range_total(value: &str) -> Option<Option<u64>> {
+    let value = value.trim();
+    let rest = value
+        .get(..6)
+        .filter(|u| u.eq_ignore_ascii_case("bytes "))
+        .and_then(|_| value.get(6..))?;
+    let rest = rest.trim().strip_prefix("*/")?.trim();
+    match rest {
+        "*" => Some(None),
+        t => Some(Some(t.parse::<u64>().ok()?)),
+    }
+}
+
 fn prefetch(state: std::sync::Arc<StreamState>) {
     use std::io::Read;
     use std::sync::atomic::Ordering;
+    // A CDN may close a length-delimited body mid-response. ureq reports that
+    // as a read error even though the bytes already buffered give us an exact
+    // offset to resume from. Retry, but stop after this many attempts that
+    // make no progress at all.
+    const MAX_STALLED_RETRIES: u32 = 3;
     let mut pos: u64 = 0;
+    let mut stalled_retries: u32 = 0;
     while !state.stop.load(Ordering::SeqCst) {
         if let Some(at) = state.take_seek() {
             state.clear_at(at);
             pos = at;
+            stalled_retries = 0;
         }
         let request_started = std::time::Instant::now();
         debug(format_args!("{}: GET range from {pos}", state.id));
@@ -1114,27 +1141,50 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
         };
         let status = res.status().as_u16();
         if status == 416 && pos > 0 {
-            // A continuation probe past EOF means the bytes we have are complete.
+            let unsat_total = res
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_unsatisfied_range_total)
+                .flatten();
             let mut b = state.buf.lock().unwrap();
-            b.complete = true;
-            if !b.total_known {
-                b.total = pos;
-                b.total_known = true;
-            }
-            state.cv.notify_all();
-            drop(b);
-            loop {
-                if state.stop.load(Ordering::SeqCst) {
+            if let Some(ut) = unsat_total {
+                if b.total_known && b.total != ut {
+                    drop(b);
+                    state.fail("the audio server reported conflicting content lengths".to_owned());
                     return;
                 }
-                if let Some(at) = state.take_seek() {
-                    state.clear_at(at);
-                    pos = at;
-                    break;
+                if !b.total_known {
+                    b.total = ut;
+                    b.total_known = true;
                 }
-                std::thread::sleep(Duration::from_millis(150));
             }
-            continue;
+            let at_end = b.total_known && pos >= b.total;
+            let unknown_end_probe = !b.total_known;
+            if at_end || unknown_end_probe {
+                b.complete = true;
+                if !b.total_known {
+                    b.total = pos;
+                    b.total_known = true;
+                }
+                state.cv.notify_all();
+                drop(b);
+                loop {
+                    if state.stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Some(at) = state.take_seek() {
+                        state.clear_at(at);
+                        pos = at;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                continue;
+            }
+            drop(b);
+            state.fail(format!("audio stream failed (HTTP {status})"));
+            return;
         }
         if !(200..300).contains(&status) {
             state.fail(format!("audio stream failed (HTTP {status})"));
@@ -1148,13 +1198,17 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
         // whole file; the authoritative total comes from Content-Range. Only a
         // whole-file (200) response may use Content-Length as the total. The
         // range is validated against the offset we asked for, so a malformed or
-        // unrelated header can never become an EOF boundary.
-        let content_range = res
-            .headers()
-            .get("content-range")
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_stream_range)
-            .filter(|r| r.start == pos);
+        // unrelated header can never become an EOF boundary. Only 206 responses
+        // carry a range body/total; ignore Content-Range on a 200.
+        let content_range = if status == 206 {
+            res.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_stream_range)
+                .filter(|r| r.start == pos)
+        } else {
+            None
+        };
         // A 206 for another offset would be appended at the wrong position;
         // refuse it rather than feeding the decoder mismatched bytes.
         if status == 206 && content_range.is_none() {
@@ -1163,18 +1217,15 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
         }
         let range_total = content_range.and_then(|r| r.total);
         let declared_end = content_range.map(|r| r.end);
-        let total = range_total
-            .or_else(|| {
-                if status == 200 {
-                    res.headers()
-                        .get("content-length")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
+        let total = if status == 200 {
+            res.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        } else {
+            range_total.unwrap_or(0)
+        };
         debug(format_args!(
             "{}: range response {status} after {:?}, total {total}",
             state.id,
@@ -1184,7 +1235,15 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
             let mut b = state.buf.lock().unwrap();
             // A validated Content-Range total is authoritative and may replace
             // a prefix length inferred from an earlier unknown-length response.
-            if total > 0 && (!b.total_known || range_total.is_some()) {
+            if let Some(rt) = range_total {
+                if b.total_known && b.total != rt {
+                    drop(b);
+                    state.fail("the audio server reported conflicting content lengths".to_owned());
+                    return;
+                }
+                b.total = rt;
+                b.total_known = true;
+            } else if total > 0 && !b.total_known {
                 b.total = total;
                 b.total_known = true;
             }
@@ -1201,6 +1260,7 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
             if let Some(at) = state.take_seek() {
                 state.clear_at(at);
                 pos = at;
+                stalled_retries = 0;
                 break;
             }
             match reader.read(&mut chunk) {
@@ -1232,6 +1292,7 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                             );
                             return;
                         }
+                        stalled_retries = 0;
                         debug(format_args!(
                             "{}: range body ended early at {pos}, requesting the rest",
                             state.id
@@ -1265,6 +1326,14 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                     break;
                 }
                 Ok(n) => {
+                    if let Some(end) = declared_end {
+                        if pos + n as u64 > end.saturating_add(1) {
+                            state.fail(
+                                "the audio server sent bytes beyond the declared range".to_owned(),
+                            );
+                            return;
+                        }
+                    }
                     if !read_any {
                         read_any = true;
                         debug(format_args!(
@@ -1273,6 +1342,7 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                             request_started.elapsed()
                         ));
                     }
+                    stalled_retries = 0;
                     let mut b = state.buf.lock().unwrap();
                     if b.base + b.bytes.len() as u64 != pos {
                         b.base = pos;
@@ -1327,8 +1397,36 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                     state.cv.notify_all();
                 }
                 Err(e) => {
-                    state.fail(format!("audio stream read failed: {e}"));
-                    return;
+                    // A CDN can close a length-delimited response mid-body.
+                    // ureq reports the incomplete framing as a read error even
+                    // though the bytes already buffered give an exact resume
+                    // offset. Retry from there with a bounded budget so a
+                    // server that repeatedly drops at the same point still
+                    // surfaces a real error.
+                    if read_any {
+                        stalled_retries = 0;
+                    } else if pos == 0 || stalled_retries >= MAX_STALLED_RETRIES {
+                        state.fail(format!("audio stream read failed: {e}"));
+                        return;
+                    } else {
+                        stalled_retries += 1;
+                    }
+                    debug(format_args!(
+                        "{}: body read failed ({e}), resuming from {pos}",
+                        state.id
+                    ));
+                    // Brief backoff, but stay responsive to a seek or drop.
+                    let paused = std::time::Instant::now();
+                    while paused.elapsed() < Duration::from_millis(100 * u64::from(stalled_retries))
+                    {
+                        if state.stop.load(Ordering::SeqCst)
+                            || state.seek_to.load(Ordering::SeqCst) != u64::MAX
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    break;
                 }
             }
         }
@@ -1455,12 +1553,24 @@ impl std::io::Seek for HttpStream {
         use std::io::SeekFrom;
         let b = self.state.buf.lock().unwrap();
         let total = self.total.max(b.total);
+        let authoritative = b.total_known;
         let target = match from {
             SeekFrom::Start(p) => p as i128,
             SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            // Without an authoritative length this is only an estimate from
+            // the bytes seen so far; mp4 decoding uses absolute seeks.
             SeekFrom::End(d) => total as i128 + d as i128,
         };
-        let target = target.clamp(0, total as i128) as u64;
+        // An unknown total is only the buffered prefix, not the file size.
+        // Clamping to it would silently turn a seek into a fragment past the
+        // prefix into a seek to the end of what we already downloaded. Only
+        // a server-stated total is a real upper bound.
+        let upper = if authoritative {
+            total as i128
+        } else {
+            u64::MAX as i128
+        };
+        let target = target.clamp(0, upper) as u64;
         if let Some(e) = &b.error {
             return Err(std::io::Error::other(e.clone()));
         }
@@ -1472,7 +1582,7 @@ impl std::io::Seek for HttpStream {
                 .store(target, std::sync::atomic::Ordering::Relaxed);
             return Ok(target);
         }
-        if target >= total {
+        if authoritative && target >= total {
             self.pos = target;
             self.state
                 .read_pos
@@ -1511,9 +1621,12 @@ impl std::io::Seek for HttpStream {
             if self.state.sparse_covers(target) || (target >= b.base && target <= end) {
                 break;
             }
-            // Only accept completion for the current window; a stale complete from
-            // before the seek was processed must not satisfy a new target.
-            if b.complete && b.base <= target && target >= end {
+            // Only a known file length lets an unfinished window serve as an
+            // EOF boundary. For an unknown-length stream a stale `complete`
+            // from before this seek must not report success over bytes that
+            // were never fetched; wait for the worker to restart at `target`.
+            // Recheck current state: the length may become known while waiting.
+            if b.total_known && b.complete && b.base <= target && target >= end {
                 break;
             }
             if indexed && !retried && started.elapsed() > Duration::from_secs(3) {
@@ -2093,6 +2206,20 @@ mod tests {
         assert!(parse_stream_range("bytes 9-3/100").is_none());
         assert!(parse_stream_range("bytes 0-9/0").is_none());
         assert!(parse_stream_range("items 0-9/10").is_none());
+    }
+
+    #[test]
+    fn range_units_and_unsatisfied_totals_are_case_insensitive() {
+        let upper = parse_stream_range("Bytes 0-1023/4096").expect("upper-case unit");
+        assert_eq!(upper.total, Some(4096));
+        assert!(parse_content_range("BYTES 0-9/10").is_some());
+
+        assert_eq!(
+            parse_unsatisfied_range_total("bytes */8192"),
+            Some(Some(8192))
+        );
+        assert_eq!(parse_unsatisfied_range_total("BYTES */ *"), Some(None));
+        assert_eq!(parse_unsatisfied_range_total("bytes 0-9/10"), None);
     }
 
     #[test]

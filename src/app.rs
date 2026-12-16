@@ -25,6 +25,7 @@ use std::time::Duration;
 
 const DESIGN_W: f32 = 1440.0;
 const DESIGN_H: f32 = 900.0;
+pub const MIN_WINDOW_SIZE: [f32; 2] = [960.0, 600.0];
 const SEARCH_ID: &str = "suisho-search";
 const MAX_THUMBS_INFLIGHT: usize = 6;
 const HISTORY_LIMIT: usize = 50;
@@ -1259,7 +1260,7 @@ impl SuishoApp {
             if delta != Vec2::ZERO {
                 let size = ctx.content_rect().size() + delta;
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                    size.max(Vec2::new(420.0, 320.0)),
+                    size.max(Vec2::new(MIN_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1])),
                 ));
             }
         }
@@ -1492,7 +1493,10 @@ impl SuishoApp {
                 d
             });
             if step != 0.0 && duration > 0.0 && self.audio.is_loaded() {
-                let target = (pos + step).clamp(0.0, duration);
+                let base = self
+                    .queued_seek
+                    .unwrap_or_else(|| self.confirmed_position());
+                let target = (base + step).clamp(0.0, duration);
                 self.seek_to(target, &ctx);
             }
         }
@@ -1514,7 +1518,11 @@ impl SuishoApp {
             }
         }
         if resp.drag_stopped() && self.audio.is_loaded() && duration > 0.0 {
-            let target = self.seek_hint.clamp(0.0, duration);
+            let target = resp
+                .interact_pointer_pos()
+                .map(|p| ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0) as f64 * duration)
+                .unwrap_or_else(|| self.seek_hint.clamp(0.0, duration));
+            self.seek_hint = target;
             self.seek_to(target, &ctx);
         }
 

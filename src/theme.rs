@@ -299,10 +299,12 @@ pub fn icon(painter: &Painter, rect: Rect, kind: Icon, color: Color32, width: f3
             }
         }
         Icon::Prev | Icon::Next => {
-            let dir = if kind == Icon::Prev { 1.0 } else { -1.0 };
+            let dir: f32 = if kind == Icon::Prev { 1.0 } else { -1.0 };
             // bar on the side the triangle points away from
+            let x0 = 12.0 - 6.0 * dir;
+            let x1 = 12.0 - 4.4 * dir;
             painter.rect_filled(
-                Rect::from_min_max(p(12.0 - 6.0 * dir, 6.0), p(12.0 - 4.4 * dir, 18.0)),
+                Rect::from_min_max(p(x0.min(x1), 6.0), p(x0.max(x1), 18.0)),
                 CornerRadius::same((s * 0.4) as u8),
                 color,
             );
