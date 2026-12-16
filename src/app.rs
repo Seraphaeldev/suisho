@@ -1876,7 +1876,6 @@ impl SuishoApp {
         self.library_search(ui, ctx, c);
         self.library_results(ui, ctx, c, now);
         self.library_player_card(ui, ctx, c, now);
-        self.library_info_card(ui, c, now);
     }
 
     fn library_header(&mut self, ui: &mut Ui, c: Canvas) {
@@ -2568,8 +2567,7 @@ impl SuishoApp {
     fn library_player_card(&mut self, ui: &mut Ui, ctx: &egui::Context, c: Canvas, now: f64) {
         let card = c.r(952.0, 128.0, 416.0, 610.0);
         let p = ui.painter().clone();
-        p.rect_filled(card, CornerRadius::same(c.f(28.0) as u8), theme::PANEL);
-        theme::outline(&p, card, c.f(28.0), white(0.10), c.f(1.0).max(1.0));
+        theme::liquid_glass(&p, card, c.f(28.0));
 
         p.text(
             c.p(984.0, 160.0),
@@ -2793,59 +2791,6 @@ impl SuishoApp {
             theme::font(c.f(11.0), Weight::Medium),
             white(0.80),
         );
-    }
-
-    fn library_info_card(&mut self, ui: &mut Ui, c: Canvas, _now: f64) {
-        // Sits below the gap that holds the seek bar and its timings.
-        let card = c.r(952.0, 744.0, 416.0, 84.0);
-        let p = ui.painter().clone();
-        p.rect_filled(card, CornerRadius::same(c.f(24.0) as u8), theme::PANEL);
-        theme::outline(&p, card, c.f(24.0), white(0.08), c.f(1.0).max(1.0));
-
-        let yt = if !self.ytdlp_checked {
-            "Checking yt-dlp…".to_owned()
-        } else {
-            match &self.ytdlp {
-                Some(v) => format!("yt-dlp {v}"),
-                None => "yt-dlp not found — install it to play audio".to_owned(),
-            }
-        };
-        let yt_ok = self.ytdlp_checked && self.ytdlp.is_some();
-        p.text(
-            c.p(984.0, 758.0),
-            Align2::LEFT_TOP,
-            yt,
-            theme::font(c.f(12.0), Weight::Regular),
-            white(if yt_ok || !self.ytdlp_checked {
-                0.62
-            } else {
-                0.80
-            }),
-        );
-        p.text(
-            c.p(984.0, 784.0),
-            Align2::LEFT_TOP,
-            "Space play · Ctrl K search · L lyrics · Esc back",
-            theme::font(c.f(11.0), Weight::Regular),
-            white(0.62),
-        );
-
-        let gear = c.r(1300.0, 760.0, 40.0, 40.0);
-        if theme::glass_button(
-            ui,
-            gear,
-            Icon::Sliders,
-            "Settings",
-            c.f(20.0),
-            0.10,
-            0.20,
-            false,
-            "info-settings",
-        )
-        .clicked()
-        {
-            self.open_settings();
-        }
     }
 
     // -----------------------------------------------------------------------

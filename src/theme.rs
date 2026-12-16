@@ -161,6 +161,53 @@ pub fn outline(painter: &Painter, rect: Rect, radius: f32, color: Color32, width
     );
 }
 
+/// A liquid-glass panel: translucent dark backing with a soft top sheen and a
+/// rim highlight. The backing stays dark enough to keep text readable over the
+/// blurred artwork.
+pub fn liquid_glass(painter: &Painter, rect: Rect, radius: f32) {
+    if !rect.is_positive() {
+        return;
+    }
+    let r = CornerRadius::same(radius as u8);
+    // Dark translucent base so the backdrop bleeds through but copy stays legible.
+    painter.rect_filled(
+        rect,
+        r,
+        Color32::from_rgba_unmultiplied(0x12, 0x18, 0x22, 0x96),
+    );
+    // Glass body: a faint white tint over the whole surface.
+    painter.rect_filled(
+        rect,
+        r,
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x08),
+    );
+    // Top sheen band to suggest curved glass.
+    let sheen = Rect::from_min_max(
+        rect.left_top(),
+        Pos2::new(rect.right(), rect.top() + rect.height() * 0.38),
+    );
+    painter.rect_filled(
+        sheen,
+        CornerRadius {
+            nw: r.nw,
+            ne: r.ne,
+            sw: 0,
+            se: 0,
+        },
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x07),
+    );
+    // Rim: soft border plus a brighter top catch.
+    outline(painter, rect, radius, white(0.18), 1.0);
+    let top = rect.shrink2(Vec2::new(radius.max(10.0), 0.0));
+    line(
+        painter,
+        Pos2::new(top.left(), rect.top() + 1.0),
+        Pos2::new(top.right(), rect.top() + 1.0),
+        white(0.34),
+        1.0,
+    );
+}
+
 /// Soft drop shadow for the cover: stacked rounded rectangles fading out.
 pub fn drop_shadow(painter: &Painter, rect: Rect, radius: f32, blur: f32, dy: f32, alpha: f32) {
     let steps = 12;
