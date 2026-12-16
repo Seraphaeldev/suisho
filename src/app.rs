@@ -183,6 +183,11 @@ enum Msg {
         generation: u64,
         target: f64,
         message: String,
+        /// True when the coordinator retired a seek whose backend order may
+        /// still be pending. The player must be retired so a late byte delivery
+        /// cannot apply that order and move active playback to the abandoned
+        /// target after the UI already restored the previous position.
+        retire: bool,
     },
 }
 
@@ -545,7 +550,11 @@ impl SuishoApp {
                         Err(e) => {
                             self.loading = None;
                             self.loading_status.clear();
-                            self.restore_in_flight = false;
+                            // No player was installed, so this load never
+                            // replaced the saved session. Keep `restore_in_flight`
+                            // set until a successful load commits a new session;
+                            // otherwise exit would overwrite the saved track and
+                            // offset with a paused, zero-position placeholder.
                             // Keep the current track intact if one was playing,
                             // and keep the failure visible until it is handled.
                             self.playback_error = Some(PlaybackFailure {
@@ -609,11 +618,20 @@ impl SuishoApp {
                     generation,
                     target,
                     message: e,
+                    retire,
                 } => {
                     if generation != self.playback_generation {
                         continue;
                     }
                     self.seek_pending = false;
+                    let retire_was_playing = retire && self.playing();
+                    if retire {
+                        // The backend order is still pending on this player.
+                        // Drop the active handle so a late byte delivery cannot
+                        // apply it and jump playback to the abandoned target;
+                        // the retry below rebuilds from the confirmed position.
+                        self.audio.stop();
+                    }
                     // Rodio can report the failed target as the current
                     // position, so recover to the last confirmed position
                     // instead of trusting `audio.position()` here.
@@ -638,6 +656,20 @@ impl SuishoApp {
                         self.playback_error = Some(PlaybackFailure {
                             message: format!("Could not resume playback: {e}"),
                             retry: self.failure_retry_playing(should_play),
+                        });
+                    }
+                    if retire && self.playback_error.is_none() {
+                        // The player was dropped while a backend seek was still
+                        // pending. Give the user a retry that resumes from the
+                        // confirmed position instead of leaving a stopped track
+                        // whose Play button would restart at zero.
+                        let fallback = self.seek_fallback;
+                        self.playback_error = Some(PlaybackFailure {
+                            message: format!("Playback interrupted: {e}"),
+                            retry: self.last_play.clone().map(|mut req| {
+                                req.resume = Some((fallback, retire_was_playing));
+                                req
+                            }),
                         });
                     }
                     self.toast(format!("Seek failed: {e}"), now);
@@ -1136,6 +1168,7 @@ impl SuishoApp {
                             generation,
                             target,
                             message: "track ended before the seek completed".to_owned(),
+                            retire: false,
                         }
                     }
                     Ok(()) => Msg::SeekDone {
@@ -1146,6 +1179,7 @@ impl SuishoApp {
                         generation,
                         target,
                         message: format!("{e:#}"),
+                        retire: false,
                     },
                 };
                 let _ = worker_tx.send(msg);
@@ -1166,14 +1200,34 @@ impl SuishoApp {
                         // An ended source can never confirm a seek; retire it
                         // now instead of waiting out the hard deadline. This
                         // is only a failure path, never a success confirmation.
+                        let ended = coordinator_player.len() == 0;
                         if cancel.load(Ordering::SeqCst)
-                            || coordinator_player.len() == 0
+                            || ended
                             || started.elapsed() >= SEEK_WATCHDOG_TIMEOUT
                         {
+                            if ended {
+                                // Rodio will never consume the worker's pending
+                                // order now that its source is gone. Installing
+                                // a replacement on this *ended* player returns
+                                // immediately (there is no live audio thread to
+                                // block on) and drops the old order, closing the
+                                // feedback channel the worker waits on so the
+                                // worker and its Arc<Player> are released.
+                                let _ = coordinator_player
+                                    .try_seek(std::time::Duration::from_secs_f64(target.max(0.0)));
+                            }
+                            // A still-live player may apply its pending order
+                            // when bytes arrive. `retire` makes the UI drop that
+                            // player rather than letting it jump to the abandoned
+                            // target after the position was restored. Do not use
+                            // a blocking `try_seek` here: on a live, stalled
+                            // player it waits on the same audio thread and can
+                            // report a false success when it is replaced.
                             break Some(Msg::SeekError {
                                 generation,
                                 target,
                                 message: "seek timed out".to_owned(),
+                                retire: true,
                             });
                         }
                     }
@@ -1231,6 +1285,27 @@ impl SuishoApp {
 
     fn playing(&self) -> bool {
         self.audio.is_loaded() && !self.audio.is_paused()
+    }
+
+    /// The state a play/pause control should show. During a restore the backend
+    /// is paused only until the initial seek lands, and activating the control
+    /// toggles the saved intent rather than the backend — so the icon, tooltip,
+    /// and accessible label must follow that intent. The clock and periodic
+    /// saves keep using `playing()`, the real backend state.
+    fn wants_play(&self) -> bool {
+        self.resume_seek.unwrap_or_else(|| self.playing())
+    }
+
+    /// The position to use when a track ends mid-seek. Rodio can report the
+    /// requested target before the coordinator confirms or rejects the seek;
+    /// an interruption retry or a stopped session must keep the pre-seek
+    /// position instead. Once the seek is settled, use the confirmed position.
+    fn end_position(&self) -> f64 {
+        if self.seek_pending {
+            self.seek_fallback
+        } else {
+            self.confirmed_position()
+        }
     }
 
     /// Write the current track and position into the config. Called on track
@@ -1744,12 +1819,12 @@ impl SuishoApp {
         let play_hit = Rect::from_center_size(play_c, Vec2::splat(c.f(58.0)));
         let play_resp = ui
             .interact(play_hit, Id::unique("play"), Sense::click())
-            .on_hover_text(if self.playing() { "Pause" } else { "Play" });
+            .on_hover_text(if self.wants_play() { "Pause" } else { "Play" });
         play_resp.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::Role::Button,
                 true,
-                if self.playing() { "Pause" } else { "Play" },
+                if self.wants_play() { "Pause" } else { "Play" },
             )
         });
         if play_resp.hovered() {
@@ -1761,7 +1836,7 @@ impl SuishoApp {
         theme::icon(
             &p,
             Rect::from_center_size(play_c, Vec2::splat(c.f(48.0))),
-            if self.playing() {
+            if self.wants_play() {
                 Icon::Pause
             } else {
                 Icon::Play
@@ -2826,12 +2901,12 @@ impl SuishoApp {
         let play = c.r(984.0, 632.0, 54.0, 54.0);
         let pr = ui
             .interact(play, Id::unique("library-play"), Sense::click())
-            .on_hover_text(if self.playing() { "Pause" } else { "Play" });
+            .on_hover_text(if self.wants_play() { "Pause" } else { "Play" });
         pr.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::Role::Button,
                 true,
-                if self.playing() { "Pause" } else { "Play" },
+                if self.wants_play() { "Pause" } else { "Play" },
             )
         });
         if pr.has_focus() {
@@ -2845,7 +2920,7 @@ impl SuishoApp {
         theme::icon(
             &p,
             Rect::from_center_size(play.center(), Vec2::splat(c.f(26.0))),
-            if self.playing() {
+            if self.wants_play() {
                 Icon::Pause
             } else {
                 Icon::Play
@@ -3380,7 +3455,9 @@ impl SuishoApp {
             mesh.add_triangle(0, 4, 5);
             mesh.add_triangle(1, 2, 3);
             mesh.add_triangle(1, 3, 4);
-            p.add(Shape::mesh(mesh));
+            // The band is taller than the icon at the sweep midpoint and can
+            // overhang the sides near the ends. Keep it on the icon only.
+            p.with_clip_rect(r).add(Shape::mesh(mesh));
         }
 
         // Subtle shadow/glow settle (0.9–1.4s).
@@ -3432,14 +3509,14 @@ impl SuishoApp {
         }
     }
 
-    /// A retry request for the failure banner. A saved resume offset is dropped
-    /// (the replacement source may reject a range seek) but its play/pause
-    /// intent is kept, so a retried paused restore does not start playing.
+    /// A retry request for a failure that happened before playback committed
+    /// (for example a failed download or an audio device that would not open).
+    /// Neither established that the saved offset was unusable, so keep it: a
+    /// successful retry should resume where the session left off. A resume seek
+    /// that actually failed uses `failure_retry_playing` instead, which falls
+    /// back to zero.
     fn failure_retry(&self) -> Option<PlayRequest> {
-        self.last_play.clone().map(|mut req| {
-            req.resume = req.resume.map(|(_, should_play)| (0.0, should_play));
-            req
-        })
+        self.last_play.clone()
     }
 
     /// A retry for a failed resume keeps the play/pause intent the user last
@@ -3609,7 +3686,7 @@ impl eframe::App for SuishoApp {
             let finished_id = self.track.as_ref().map(|t| t.id.clone());
             // Freeze fallback clock so position doesn't drift while handling end-of-track.
             if self.clock_started.is_some() {
-                self.clock_base = self.confirmed_position();
+                self.clock_base = self.end_position();
                 self.clock_started = None;
             }
             if let Some(err) = self.audio.stream_error() {
@@ -3617,7 +3694,7 @@ impl eframe::App for SuishoApp {
                 // Surface it instead of silently skipping the rest of the track.
                 if self.auto_advance_blocked_id.as_ref() != finished_id.as_ref() {
                     self.auto_advance_blocked_id = finished_id.clone();
-                    let final_pos = self.confirmed_position();
+                    let final_pos = self.end_position();
                     self.audio.stop();
                     self.invalidate_seek();
                     self.seek_pending = false;
@@ -3728,7 +3805,7 @@ impl eframe::App for SuishoApp {
                 self.start_play(v, &ctx);
                 self.auto_advance_blocked_id = from;
             } else {
-                let final_pos = self.confirmed_position();
+                let final_pos = self.end_position();
                 self.audio.stop();
                 self.invalidate_seek();
                 self.seek_pending = false;

@@ -789,6 +789,10 @@ const MOOF_PREFIX: u64 = 4 * 1024;
 /// only very long videos reach the cap, and then the oldest bytes are dropped.
 const MAX_BUFFER: u64 = 24 * 1024 * 1024;
 const KEEP_BEHIND: u64 = 2 * 1024 * 1024;
+/// One budget for recovering a stalled stream. The reader and the reconnect
+/// worker share it so one cannot give up while the other still has a retry
+/// left; making progress clears it and starts a fresh window on the next stall.
+const RECOVERY_BUDGET: Duration = Duration::from_secs(40);
 
 struct StreamBuf {
     /// Absolute byte offset of `bytes[0]` in the remote file.
@@ -800,6 +804,8 @@ struct StreamBuf {
     total_known: bool,
     complete: bool,
     error: Option<String>,
+    /// Deadline shared by the reader and the worker for the current stall.
+    recover_until: Option<std::time::Instant>,
 }
 
 /// A short run of bytes cached outside the sequential window, currently the
@@ -844,7 +850,27 @@ impl StreamState {
         b.bytes.clear();
         b.complete = false;
         b.error = None;
+        // A seek is a fresh start: any recovery budget from the old position
+        // no longer applies to the new one.
+        b.recover_until = None;
         self.cv.notify_all();
+    }
+
+    /// true while the shared recovery budget still has time. The first caller
+    /// starts the clock; both sides see the same deadline.
+    fn recovery_alive(&self) -> bool {
+        let mut b = self.buf.lock().unwrap();
+        let now = std::time::Instant::now();
+        let deadline = *b.recover_until.get_or_insert_with(|| now + RECOVERY_BUDGET);
+        now < deadline
+    }
+
+    /// Bytes arrived: clear the budget so the next stall gets a fresh window.
+    fn recovered(&self) {
+        let mut b = self.buf.lock().unwrap();
+        if b.recover_until.take().is_some() {
+            self.cv.notify_all();
+        }
     }
 
     fn request_seek(&self, at: u64) {
@@ -1158,7 +1184,7 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                 // Give it the same bounded retry as a dropped body, keeping
                 // the offset and the bytes already buffered. Invalid range
                 // responses are rejected below, never retried as transport.
-                if pos == 0 || stalled_retries >= MAX_STALLED_RETRIES {
+                if pos == 0 || stalled_retries >= MAX_STALLED_RETRIES || !state.recovery_alive() {
                     state.fail(format!("stream request failed: {e}"));
                     return;
                 }
@@ -1195,6 +1221,20 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                     return;
                 }
                 if !b.total_known {
+                    // A 416's total must not be smaller than bytes already
+                    // received: `byte_len()` would then report a length the
+                    // reader can exceed, and a valid buffered prefix would look
+                    // like it was past EOF. An equal total legitimately means
+                    // we are exactly at the end.
+                    let observed = b.base + b.bytes.len() as u64;
+                    if ut < observed {
+                        drop(b);
+                        state.fail(
+                            "the audio server reported a total smaller than bytes received"
+                                .to_owned(),
+                        );
+                        return;
+                    }
                     b.total = ut;
                     b.total_known = true;
                 }
@@ -1354,6 +1394,7 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                             return;
                         }
                         stalled_retries = 0;
+                        state.recovered();
                         debug(format_args!(
                             "{}: range body ended early at {pos}, requesting the rest",
                             state.id
@@ -1404,6 +1445,7 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                         ));
                     }
                     stalled_retries = 0;
+                    state.recovered();
                     let mut b = state.buf.lock().unwrap();
                     if b.base + b.bytes.len() as u64 != pos {
                         b.base = pos;
@@ -1466,7 +1508,10 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                     // surfaces a real error.
                     if read_any {
                         stalled_retries = 0;
-                    } else if pos == 0 || stalled_retries >= MAX_STALLED_RETRIES {
+                    } else if pos == 0
+                        || stalled_retries >= MAX_STALLED_RETRIES
+                        || !state.recovery_alive()
+                    {
                         state.fail(format!("audio stream read failed: {e}"));
                         return;
                     } else {
@@ -1500,7 +1545,6 @@ impl std::io::Read for HttpStream {
         if out.is_empty() {
             return Ok(0);
         }
-        let started = std::time::Instant::now();
         self.state.read_pos.store(self.pos, Ordering::Relaxed);
         let mut b = self.state.buf.lock().unwrap();
         loop {
@@ -1584,13 +1628,19 @@ impl std::io::Read for HttpStream {
                 {
                     continue;
                 }
-                if started.elapsed() > Duration::from_secs(40) {
-                    // The decoder ends the source on this timeout. Publish it
-                    // too so the app reports an interruption with a retry
-                    // instead of treating it as a natural track end while the
-                    // worker is still retrying the body.
-                    drop(b);
-                    self.state.fail("audio stream stalled".to_owned());
+                // Share the recovery budget with the reconnect worker instead
+                // of using this `read` call's own elapsed time: a fresh retry
+                // must be allowed to supply bytes before we give up.
+                let deadline = *b
+                    .recover_until
+                    .get_or_insert_with(|| std::time::Instant::now() + RECOVERY_BUDGET);
+                if std::time::Instant::now() >= deadline {
+                    // Set the error under the same guard that verified the
+                    // stall. Dropping `b` before `fail` would let the worker
+                    // publish the awaited bytes in between, leaving a sticky
+                    // error that hides an available result.
+                    b.error = Some("audio stream stalled".to_owned());
+                    self.state.cv.notify_all();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "audio stream stalled",
@@ -1615,9 +1665,15 @@ impl std::io::Read for HttpStream {
             {
                 continue;
             }
-            if started.elapsed() > Duration::from_secs(40) {
-                drop(b);
-                self.state.fail("audio stream stalled".to_owned());
+            let deadline = *b
+                .recover_until
+                .get_or_insert_with(|| std::time::Instant::now() + RECOVERY_BUDGET);
+            if std::time::Instant::now() >= deadline {
+                // See the other wait above: record under this guard so a wake
+                // that arrived in the meantime cannot be masked by a late
+                // sticky error.
+                b.error = Some("audio stream stalled".to_owned());
+                self.state.cv.notify_all();
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "audio stream stalled",
@@ -1790,6 +1846,7 @@ where
             total_known: false,
             complete: false,
             error: None,
+            recover_until: None,
         }),
         cv: std::sync::Condvar::new(),
         url,
