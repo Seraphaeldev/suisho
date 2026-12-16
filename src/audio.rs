@@ -49,8 +49,6 @@ impl AudioEngine {
     /// separately on a worker thread so a slow HTTP seek never blocks the UI.
     pub fn load_at(&mut self, path: &Path, duration: f64, play: bool) -> Result<()> {
         self.ensure_stream()?;
-        let stream = self.stream.as_ref().expect("stream just ensured");
-        let player = Arc::new(Player::connect_new(stream.mixer()));
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let source = Decoder::try_from(file).context("decode audio (expected AAC/M4A)")?;
         // The container knows its own length; this keeps a cached song's
@@ -59,6 +57,15 @@ impl AudioEngine {
             .total_duration()
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
+        // A seek worker may still hold the previous player's Arc, so replacing
+        // `self.player` alone would leave track A audible alongside B. Stop it
+        // only now that the replacement source is ready; if preparation above
+        // failed, the old player keeps running.
+        if let Some(old) = &self.player {
+            old.stop();
+        }
+        let stream = self.stream.as_ref().expect("stream just ensured");
+        let player = Arc::new(Player::connect_new(stream.mixer()));
         player.set_volume(self.volume);
         if !play {
             // Pause before appending so nothing from offset zero is rendered
@@ -88,12 +95,17 @@ impl AudioEngine {
         S: Source<Item = f32> + Send + 'static,
     {
         self.ensure_stream()?;
-        let sink = self.stream.as_ref().expect("stream just ensured");
-        let player = Arc::new(Player::connect_new(sink.mixer()));
         let decoded = source
             .total_duration()
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
+        // See `load_at`: stop the previous player once the replacement is
+        // ready so a worker still holding it cannot leave both tracks playing.
+        if let Some(old) = &self.player {
+            old.stop();
+        }
+        let sink = self.stream.as_ref().expect("stream just ensured");
+        let player = Arc::new(Player::connect_new(sink.mixer()));
         player.set_volume(self.volume);
         if !play {
             player.pause();

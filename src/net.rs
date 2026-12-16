@@ -650,6 +650,25 @@ where
         .header("Range", "bytes=0-")
         .call()
         .with_context(|| "download audio stream")?;
+    // A server may answer `bytes=0-` with a range whose total is unknown
+    // (`bytes 0-N/*`). We cannot validate or publish a whole file from that
+    // response, and the same Range request would be rejected again on retry.
+    // A plain GET returns a whole-file 200 with Content-Length that can be
+    // checked below, so use it for this fallback.
+    if res.status().as_u16() == 206
+        && res
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range)
+            .is_none()
+    {
+        res = agent()
+            .get(url)
+            .header("User-Agent", UA)
+            .call()
+            .with_context(|| "download audio stream without Range")?;
+    }
     let status = res.status().as_u16();
     let (expected_total, expected_len): (u64, Option<u64>) = match status {
         200 => {
@@ -1180,14 +1199,13 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                     b.total_known = true;
                 }
             }
+            // Only a validated total proves a 416 means EOF. A bare 416 with
+            // no numeric Content-Range rejects this offset but says nothing
+            // about the file length; reporting clean EOF there would hide a
+            // truncated stream as a successfully finished track.
             let at_end = b.total_known && pos >= b.total;
-            let unknown_end_probe = !b.total_known;
-            if at_end || unknown_end_probe {
+            if at_end {
                 b.complete = true;
-                // A bare 416 only rejects this offset; it does not reveal the
-                // real file size, so never publish the requested byte as an
-                // authoritative total. A numeric Content-Range above was
-                // already applied when present.
                 state.cv.notify_all();
                 drop(b);
                 loop {
@@ -1277,7 +1295,16 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                 }
                 b.total = rt;
                 b.total_known = true;
-            } else if total > 0 && !b.total_known {
+            } else if total > 0 {
+                // A whole-file 200 can restart a stream whose length is
+                // already known (e.g. a seek back to byte zero). A conflicting
+                // Content-Length must be rejected, not left in place: reading
+                // would hit the old total and report a premature EOF.
+                if b.total_known && b.total != total {
+                    drop(b);
+                    state.fail("the audio server reported conflicting content lengths".to_owned());
+                    return;
+                }
                 b.total = total;
                 b.total_known = true;
             }

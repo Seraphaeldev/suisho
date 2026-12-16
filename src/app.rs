@@ -20,7 +20,7 @@ use egui::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +32,8 @@ const MAX_THUMBS_INFLIGHT: usize = 6;
 const HISTORY_LIMIT: usize = 50;
 /// Upper bound for a single backend seek. `HttpStream::seek` itself times out
 /// after 8 s, so this only fires when rodio is truly wedged (e.g. its source
-/// ended between the last periodic check and the queue reaching zero).
+/// ended between the last periodic check and the queue reaching zero). The
+/// timed-out request is retired here; the blocked worker is never waited on.
 const SEEK_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// `SUISHO_DEBUG=1` makes the app explain its timing on stderr.
@@ -624,17 +625,19 @@ impl SuishoApp {
                     } else {
                         Some(std::time::Instant::now())
                     };
-                    if self.resume_seek.take().is_some() {
+                    if let Some(should_play) = self.resume_seek.take() {
                         // The saved offset was never reached. Keep it out of
                         // the runtime fallback and the next persisted session.
                         self.restore_in_flight = false;
                         self.seek_hint = 0.0;
                         self.seek_fallback = 0.0;
                         self.clock_base = 0.0;
-                        self.seek_failed_target = None;
+                        // Keep the failed-target marker: rodio can still read
+                        // the rejected offset, and `confirmed_position` must go
+                        // on rejecting it until the backend moves away.
                         self.playback_error = Some(PlaybackFailure {
                             message: format!("Could not resume playback: {e}"),
-                            retry: self.failure_retry(),
+                            retry: self.failure_retry_playing(should_play),
                         });
                     }
                     self.toast(format!("Seek failed: {e}"), now);
@@ -1108,65 +1111,77 @@ impl SuishoApp {
         let generation = self.playback_generation;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        // One cancel flag per seek. Replacing the player signals it so a worker
-        // rodio left blocked can be released even before it notices the source
-        // ended.
+        // One cancel flag per seek. Replacing or stopping the player retires
+        // this request before its deadline without touching the blocked API.
         let cancel = Arc::new(AtomicBool::new(false));
         self.seek_cancel = cancel.clone();
         std::thread::spawn(move || {
-            let finished = Arc::new(AtomicBool::new(false));
+            let (result_tx, result_rx) = channel::<Msg>();
 
             // Rodio keeps a single pending seek order and blocks in `try_seek`
             // until the audio thread consumes it. If the source ends first, no
-            // periodic access runs to consume it and `try_seek` never returns:
-            // a generation check alone cannot reject a result that never
-            // arrives. Replacing the pending order drops the old feedback
-            // sender, closing the channel the worker is waiting on.
-            let watchdog_player = player.clone();
-            let watchdog_finished = finished.clone();
-            let watchdog_cancel = cancel.clone();
+            // periodic access runs to consume it and `try_seek` never returns.
+            // Run it on a worker whose result is only delivered by the
+            // coordinator below; a late result from a retired request goes to
+            // a closed channel and is discarded.
+            let coordinator_player = player.clone();
+            let worker_tx = result_tx.clone();
             std::thread::spawn(move || {
-                let started = std::time::Instant::now();
-                while !watchdog_finished.load(Ordering::SeqCst) {
-                    if watchdog_cancel.load(Ordering::SeqCst)
-                        || watchdog_player.len() == 0
-                        || started.elapsed() >= SEEK_WATCHDOG_TIMEOUT
-                    {
-                        // On an empty player this returns immediately; on a
-                        // live one the next periodic access consumes the new
-                        // order. Either way the old sender is dropped and the
-                        // blocked worker is released.
-                        let _ = watchdog_player
-                            .try_seek(std::time::Duration::from_secs_f64(target.max(0.0)));
-                        break;
+                let msg = match crate::audio::seek_player(&player, target) {
+                    Ok(()) if player.len() == 0 => {
+                        // The source ended while the seek was in flight. Rodio
+                        // no-ops seeks on an empty player, so do not publish a
+                        // target that playback never actually reached.
+                        Msg::SeekError {
+                            generation,
+                            target,
+                            message: "track ended before the seek completed".to_owned(),
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            });
-
-            let msg = match crate::audio::seek_player(&player, target) {
-                Ok(()) if player.len() == 0 => {
-                    // The source ended while the seek was in flight. Rodio
-                    // no-ops seeks on an empty player, so do not publish a
-                    // target that playback never actually reached.
-                    Msg::SeekError {
+                    Ok(()) => Msg::SeekDone {
+                        generation,
+                        position: target,
+                    },
+                    Err(e) => Msg::SeekError {
                         generation,
                         target,
-                        message: "track ended before the seek completed".to_owned(),
+                        message: format!("{e:#}"),
+                    },
+                };
+                let _ = worker_tx.send(msg);
+            });
+            drop(result_tx);
+
+            // Enforce the deadline here, outside the blocked backend call.
+            // Calling `try_seek` from this thread would wait on the same mutex
+            // the audio thread holds while the source is stalled, and rodio
+            // reports `Ok` when a replacement closes the feedback channel —
+            // neither is a confirmation that the target was reached.
+            let started = std::time::Instant::now();
+            let msg = loop {
+                match result_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(msg) => break Some(msg),
+                    Err(RecvTimeoutError::Disconnected) => break None,
+                    Err(RecvTimeoutError::Timeout) => {
+                        // An ended source can never confirm a seek; retire it
+                        // now instead of waiting out the hard deadline. This
+                        // is only a failure path, never a success confirmation.
+                        if cancel.load(Ordering::SeqCst)
+                            || coordinator_player.len() == 0
+                            || started.elapsed() >= SEEK_WATCHDOG_TIMEOUT
+                        {
+                            break Some(Msg::SeekError {
+                                generation,
+                                target,
+                                message: "seek timed out".to_owned(),
+                            });
+                        }
                     }
                 }
-                Ok(()) => Msg::SeekDone {
-                    generation,
-                    position: target,
-                },
-                Err(e) => Msg::SeekError {
-                    generation,
-                    target,
-                    message: format!("{e:#}"),
-                },
             };
-            finished.store(true, Ordering::SeqCst);
-            let _ = tx.send(msg);
+            if let Some(msg) = msg {
+                let _ = tx.send(msg);
+            }
             ctx.request_repaint();
         });
     }
@@ -1234,7 +1249,10 @@ impl SuishoApp {
             // backend; save the position playing before it instead.
             self.seek_fallback
         } else {
-            self.position()
+            // `position()` includes the live drag preview. A periodic save or
+            // exit while the pointer is held must not persist a target the
+            // user has not committed.
+            self.confirmed_position()
         };
         let playing = self.audio.is_loaded() && !self.audio.is_paused();
         self.cfg.last = Some(PlaybackState {
@@ -3420,6 +3438,15 @@ impl SuishoApp {
     fn failure_retry(&self) -> Option<PlayRequest> {
         self.last_play.clone().map(|mut req| {
             req.resume = req.resume.map(|(_, should_play)| (0.0, should_play));
+            req
+        })
+    }
+
+    /// A retry for a failed resume keeps the play/pause intent the user last
+    /// chose (including a toggle made while the initial seek was in flight).
+    fn failure_retry_playing(&self, should_play: bool) -> Option<PlayRequest> {
+        self.last_play.clone().map(|mut req| {
+            req.resume = Some((0.0, should_play));
             req
         })
     }
