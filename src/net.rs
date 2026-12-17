@@ -798,6 +798,8 @@ struct StreamBuf {
     /// Absolute byte offset of `bytes[0]` in the remote file.
     base: u64,
     bytes: Vec<u8>,
+    /// Highest absolute end offset actually received (not a seek target).
+    received_end: u64,
     total: u64,
     /// True when `total` came from the server (Content-Range/Content-Length),
     /// not from bytes observed so far.
@@ -885,10 +887,16 @@ impl StreamState {
     }
 
     fn add_sparse(&self, start: u64, data: Vec<u8>) {
+        let end = start + data.len() as u64;
         let mut blocks = self.sparse.lock().unwrap();
         let at = blocks.partition_point(|b| b.start < start);
         blocks.insert(at, SparseBlock { start, data });
         drop(blocks);
+        if let Ok(mut b) = self.buf.lock() {
+            if end > b.received_end {
+                b.received_end = end;
+            }
+        }
         self.cv.notify_all();
     }
 
@@ -1172,11 +1180,30 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                 state.clear_at(at);
                 *pos = at;
                 *stalled_retries = 0;
-                false
-            } else {
-                state.fail(msg);
-                true
+                return false;
             }
+            // Commit the error only if no seek wins admission at the same time.
+            let mut b = state.buf.lock().unwrap();
+            if let Some(at) = match state
+                .seek_to
+                .swap(u64::MAX, std::sync::atomic::Ordering::SeqCst)
+            {
+                u64::MAX => None,
+                at => Some(at),
+            } {
+                b.base = at;
+                b.bytes.clear();
+                b.complete = false;
+                b.error = None;
+                b.recover_until = None;
+                state.cv.notify_all();
+                *pos = at;
+                *stalled_retries = 0;
+                return false;
+            }
+            b.error = Some(msg);
+            state.cv.notify_all();
+            true
         };
     while !state.stop.load(Ordering::SeqCst) {
         if let Some(at) = state.take_seek() {
@@ -1254,7 +1281,7 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                     // reader can exceed, and a valid buffered prefix would look
                     // like it was past EOF. An equal total legitimately means
                     // we are exactly at the end.
-                    let observed = b.base + b.bytes.len() as u64;
+                    let observed = b.received_end;
                     if ut < observed {
                         drop(b);
                         if terminal_error(
@@ -1564,6 +1591,9 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                     }
                     b.bytes.extend_from_slice(&chunk[..n]);
                     let end_pos = pos + n as u64;
+                    if end_pos > b.received_end {
+                        b.received_end = end_pos;
+                    }
                     if b.total < end_pos {
                         // Only extend total for unknown-length responses; a known
                         // server total must not be overwritten by bytes observed.
@@ -1960,6 +1990,7 @@ where
         buf: std::sync::Mutex::new(StreamBuf {
             base: 0,
             bytes: Vec::new(),
+            received_end: 0,
             total: 0,
             total_known: false,
             complete: false,

@@ -489,7 +489,9 @@ impl SuishoApp {
                     let (start, should_play) = resume.unwrap_or((0.0, true));
                     // Start paused for a resume: the seek runs on a worker
                     // thread, and nothing from offset zero should be heard
-                    // while it waits for the target bytes.
+                    // while it waits for the target bytes. Small saved offsets
+                    // are not seeked; start the clock at zero so they are not
+                    // reported as already played.
                     let initial_play = if start > 0.5 { false } else { should_play };
                     let loaded = match source {
                         TrackSource::File(path) => {
@@ -520,15 +522,17 @@ impl SuishoApp {
                                     }
                                 }
                             }
-                            self.seek_hint = if start > 0.5 { start } else { 0.0 };
-                            self.seek_fallback = self.seek_hint;
+                            let initial_pos = if start > 0.5 { start } else { 0.0 };
+                            self.seek_hint = initial_pos;
+                            self.seek_fallback = initial_pos;
                             self.seek_failed_target = None;
                             self.queued_seek = None;
                             self.active_seek_target = None;
                             self.resume_seek = None;
                             self.seek_pending = false;
                             self.auto_advance_blocked_id = None;
-                            self.clock_base = start.max(0.0);
+                            self.drag_preview = None;
+                            self.clock_base = initial_pos;
                             self.clock_started = if self.audio.is_paused() {
                                 None
                             } else {
@@ -682,13 +686,17 @@ impl SuishoApp {
                         // Keep the failed-target marker: rodio can still read
                         // the rejected offset, and `confirmed_position` must go
                         // on rejecting it until the backend moves away.
-                        self.playback_error = Some(PlaybackFailure {
-                            message: format!("Could not resume playback: {e}"),
-                            // Retry the track this seek belonged to. A newer play
-                            // request may have replaced `last_play` meanwhile.
-                            retry: Self::retry_from(&resume.request, 0.0, resume.should_play),
-                            seek_failure: true,
-                        });
+                        // Do not overwrite a newer explicit load failure (e.g. a
+                        // failed replacement request) that is still on screen.
+                        if self.playback_error.as_ref().is_none_or(|f| f.seek_failure) {
+                            self.playback_error = Some(PlaybackFailure {
+                                message: format!("Could not resume playback: {e}"),
+                                // Retry the track this seek belonged to. A newer
+                                // play request may have replaced `last_play`.
+                                retry: Self::retry_from(&resume.request, 0.0, resume.should_play),
+                                seek_failure: true,
+                            });
+                        }
                     }
                     if retire && self.playback_error.is_none() {
                         // The player was dropped while a backend seek was still
@@ -696,12 +704,16 @@ impl SuishoApp {
                         // confirmed position instead of leaving a stopped track
                         // whose Play button would restart at zero.
                         let fallback = self.seek_fallback;
+                        let retry = self.track.as_ref().map(|t| PlayRequest {
+                            id: t.id.clone(),
+                            raw_title: String::new(),
+                            channel: t.artist.clone(),
+                            known: Some(t.saved()),
+                            resume: Some((fallback, retire_was_playing)),
+                        });
                         self.playback_error = Some(PlaybackFailure {
                             message: format!("Playback interrupted: {e}"),
-                            retry: self.last_play.clone().map(|mut req| {
-                                req.resume = Some((fallback, retire_was_playing));
-                                req
-                            }),
+                            retry,
                             seek_failure: true,
                         });
                     }
@@ -1129,6 +1141,7 @@ impl SuishoApp {
     }
 
     fn open_library(&mut self) {
+        self.drag_preview = None;
         self.view = View::Library;
     }
 
@@ -3754,6 +3767,7 @@ impl eframe::App for SuishoApp {
                     self.active_seek_target = None;
                     self.resume_seek = None;
                     self.seek_hint = 0.0;
+                    self.drag_preview = None;
                     self.clock_base = final_pos;
                     self.clock_started = None;
                     self.seek_fallback = final_pos;
