@@ -88,12 +88,22 @@ struct PlayRequest {
     resume: Option<(f64, bool)>,
 }
 
+/// An initial resume seek still in flight. The request that started it is kept
+/// so a later play request cannot change the identity of its retry.
+struct ResumeSeek {
+    should_play: bool,
+    request: PlayRequest,
+}
+
 /// A playback failure that stays on screen until the user retries or dismisses
 /// it, instead of disappearing with a four-second toast.
 #[derive(Clone)]
 struct PlaybackFailure {
     message: String,
     retry: Option<PlayRequest>,
+    /// True when the failure came from a seek. A later successful seek on the
+    /// same player resolves it; a load failure for another track does not.
+    seek_failure: bool,
 }
 
 #[derive(Clone)]
@@ -136,6 +146,9 @@ struct ReadyTrack {
     source: TrackSource,
     /// `(position_secs, should_play)` when restoring the last session.
     resume: Option<(f64, bool)>,
+    /// The request this track was opened for, captured before a newer play
+    /// request can replace `last_play` while the resume seek is still running.
+    request: PlayRequest,
 }
 
 /// Where the audio for a ready track comes from: a finished cache file, or a
@@ -275,6 +288,10 @@ pub struct SuishoApp {
     /// A restored position that rodio has not reported yet because the sink is
     /// paused. Displayed (and persisted) until playback actually reaches it.
     seek_hint: f64,
+    /// The target shown while a seek slider is held, before the seek is
+    /// dispatched on release. Kept separately so dragging backwards previews
+    /// the new position without persisting it.
+    drag_preview: Option<f64>,
     /// A seek dispatched to the audio worker; the displayed position follows
     /// `seek_hint` until the worker reports success or failure.
     seek_pending: bool,
@@ -287,9 +304,9 @@ pub struct SuishoApp {
     /// The newest seek requested while another was still in flight. Backend
     /// seeks run one at a time so they cannot land out of user order.
     queued_seek: Option<f64>,
-    /// An initial resume seek still in flight. The value is whether playback
-    /// should start once the off-thread seek reaches the requested offset.
-    resume_seek: Option<bool>,
+    /// An initial resume seek still in flight. Playback starts once the
+    /// off-thread seek reaches the requested offset, if that was the intent.
+    resume_seek: Option<ResumeSeek>,
     /// Signals the in-flight seek's watchdog to release a worker blocked in
     /// rodio's `try_seek` (e.g. when the player is replaced or stopped).
     seek_cancel: Arc<AtomicBool>,
@@ -390,6 +407,7 @@ impl SuishoApp {
             restore_in_flight,
             last_persist: -100.0,
             seek_hint: 0.0,
+            drag_preview: None,
             seek_pending: false,
             seek_fallback: 0.0,
             seek_failed_target: None,
@@ -466,6 +484,7 @@ impl SuishoApp {
                         duration,
                         source,
                         resume,
+                        request,
                     } = *rt;
                     let (start, should_play) = resume.unwrap_or((0.0, true));
                     // Start paused for a resume: the seek runs on a worker
@@ -519,7 +538,10 @@ impl SuishoApp {
                                 // Seek to the resume offset on a worker thread.
                                 // The HTTP seek can wait for the target bytes,
                                 // so it must never run on the UI thread.
-                                self.resume_seek = Some(should_play);
+                                self.resume_seek = Some(ResumeSeek {
+                                    should_play,
+                                    request,
+                                });
                                 self.dispatch_seek(start, ctx);
                             }
                             self.track = Some(Track {
@@ -560,6 +582,7 @@ impl SuishoApp {
                             self.playback_error = Some(PlaybackFailure {
                                 message: format!("Audio error: {e}"),
                                 retry: self.failure_retry(),
+                                seek_failure: false,
                             });
                         }
                     }
@@ -584,6 +607,7 @@ impl SuishoApp {
                     self.playback_error = Some(PlaybackFailure {
                         message: e,
                         retry: self.failure_retry(),
+                        seek_failure: false,
                     });
                 }
                 Msg::SeekDone {
@@ -598,16 +622,21 @@ impl SuishoApp {
                     self.seek_fallback = position;
                     self.seek_failed_target = None;
                     self.clock_base = position;
-                    if let Some(should_play) = self.resume_seek.take() {
+                    if let Some(resume) = self.resume_seek.take() {
                         // The initial resume seek reached its offset; the
                         // saved session is now safe to overwrite.
                         self.restore_in_flight = false;
-                        if should_play {
+                        if resume.should_play {
                             self.audio.play();
                         }
                     }
                     if !self.audio.is_paused() {
                         self.clock_started = Some(std::time::Instant::now());
+                    }
+                    // A successful seek resolves a previous seek failure for this
+                    // same player. Do not clear a load failure for another track.
+                    if self.playback_error.as_ref().is_some_and(|f| f.seek_failure) {
+                        self.playback_error = None;
                     }
                     self.save_last();
                     if let Some(next) = self.queued_seek.take() {
@@ -643,7 +672,7 @@ impl SuishoApp {
                     } else {
                         Some(std::time::Instant::now())
                     };
-                    if let Some(should_play) = self.resume_seek.take() {
+                    if let Some(resume) = self.resume_seek.take() {
                         // The saved offset was never reached. Keep it out of
                         // the runtime fallback and the next persisted session.
                         self.restore_in_flight = false;
@@ -655,7 +684,10 @@ impl SuishoApp {
                         // on rejecting it until the backend moves away.
                         self.playback_error = Some(PlaybackFailure {
                             message: format!("Could not resume playback: {e}"),
-                            retry: self.failure_retry_playing(should_play),
+                            // Retry the track this seek belonged to. A newer play
+                            // request may have replaced `last_play` meanwhile.
+                            retry: Self::retry_from(&resume.request, 0.0, resume.should_play),
+                            seek_failure: true,
                         });
                     }
                     if retire && self.playback_error.is_none() {
@@ -670,6 +702,7 @@ impl SuishoApp {
                                 req.resume = Some((fallback, retire_was_playing));
                                 req
                             }),
+                            seek_failure: true,
                         });
                     }
                     self.toast(format!("Seek failed: {e}"), now);
@@ -800,13 +833,14 @@ impl SuishoApp {
         if self.loading.is_some() {
             return;
         }
-        self.last_play = Some(PlayRequest {
+        let request = PlayRequest {
             id: id.clone(),
             raw_title: raw_title.clone(),
             channel: channel.clone(),
             known: known.clone(),
             resume,
-        });
+        };
+        self.last_play = Some(request.clone());
         self.playback_error = None;
         self.auto_advance_blocked_id = None;
         self.loading = Some(id.clone());
@@ -825,6 +859,7 @@ impl SuishoApp {
         let cache = config::cache_dir();
         let duration_hint = known.as_ref().map(|k| k.duration).unwrap_or(0.0);
         let id_for_progress = id.clone();
+        let request_for_track = request.clone();
         std::thread::spawn(move || {
             // Resolve cleaned metadata before the network work so lyrics can be
             // looked up in parallel with the download.
@@ -962,6 +997,8 @@ impl SuishoApp {
                         (position.max(0.0), should_play)
                     }
                 });
+                let mut request = request_for_track;
+                request.resume = resume;
                 Ok(ReadyTrack {
                     id,
                     title,
@@ -970,6 +1007,7 @@ impl SuishoApp {
                     duration,
                     source,
                     resume,
+                    request,
                 })
             });
 
@@ -1068,7 +1106,7 @@ impl SuishoApp {
             if let Some(pending) = self.resume_seek.as_mut() {
                 // The source is paused only until the initial seek lands.
                 // Toggle the intent without starting playback from offset zero.
-                *pending = !*pending;
+                pending.should_play = !pending.should_play;
             } else if self.audio.is_paused() {
                 let base = self.confirmed_position();
                 self.audio.play();
@@ -1192,37 +1230,43 @@ impl SuishoApp {
             // reports `Ok` when a replacement closes the feedback channel —
             // neither is a confirmation that the target was reached.
             let started = std::time::Instant::now();
+            let mut cancelled = false;
             let msg = loop {
                 match result_rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(msg) => break Some(msg),
                     Err(RecvTimeoutError::Disconnected) => break None,
                     Err(RecvTimeoutError::Timeout) => {
-                        // An ended source can never confirm a seek; retire it
-                        // now instead of waiting out the hard deadline. This
-                        // is only a failure path, never a success confirmation.
                         let ended = coordinator_player.len() == 0;
-                        if cancel.load(Ordering::SeqCst)
-                            || ended
-                            || started.elapsed() >= SEEK_WATCHDOG_TIMEOUT
-                        {
-                            if ended {
-                                // Rodio will never consume the worker's pending
-                                // order now that its source is gone. Installing
-                                // a replacement on this *ended* player returns
-                                // immediately (there is no live audio thread to
-                                // block on) and drops the old order, closing the
-                                // feedback channel the worker waits on so the
-                                // worker and its Arc<Player> are released.
-                                let _ = coordinator_player
-                                    .try_seek(std::time::Duration::from_secs_f64(target.max(0.0)));
+                        cancelled = cancelled || cancel.load(Ordering::SeqCst);
+                        if ended {
+                            // Rodio will never consume the worker's pending
+                            // order now that its source is gone. Installing a
+                            // replacement on this *ended* player returns
+                            // immediately and drops the old order, closing the
+                            // feedback channel so the worker is released.
+                            let _ = coordinator_player
+                                .try_seek(std::time::Duration::from_secs_f64(target.max(0.0)));
+                            if cancelled {
+                                break None;
                             }
-                            // A still-live player may apply its pending order
-                            // when bytes arrive. `retire` makes the UI drop that
-                            // player rather than letting it jump to the abandoned
-                            // target after the position was restored. Do not use
-                            // a blocking `try_seek` here: on a live, stalled
-                            // player it waits on the same audio thread and can
-                            // report a false success when it is replaced.
+                            break Some(Msg::SeekError {
+                                generation,
+                                target,
+                                message: "seek timed out".to_owned(),
+                                retire: true,
+                            });
+                        }
+                        if cancelled {
+                            // The seek was superseded, but the old player may
+                            // still be live. Keep cleanup active until the worker
+                            // returns or the player becomes empty; do not issue a
+                            // replacement seek on a live player.
+                            continue;
+                        }
+                        if started.elapsed() >= SEEK_WATCHDOG_TIMEOUT {
+                            // A still-live player may apply its pending order when
+                            // bytes arrive. `retire` makes the UI drop that player
+                            // instead of letting it jump to the abandoned target.
                             break Some(Msg::SeekError {
                                 generation,
                                 target,
@@ -1263,6 +1307,9 @@ impl SuishoApp {
     }
 
     fn position(&self) -> f64 {
+        if let Some(preview) = self.drag_preview {
+            return preview;
+        }
         let effective = self.confirmed_position();
         // During an active seek, show the requested target (including backward seeks).
         // For restore hints (not pending), only use hint while backend is behind.
@@ -1293,7 +1340,10 @@ impl SuishoApp {
     /// and accessible label must follow that intent. The clock and periodic
     /// saves keep using `playing()`, the real backend state.
     fn wants_play(&self) -> bool {
-        self.resume_seek.unwrap_or_else(|| self.playing())
+        self.resume_seek
+            .as_ref()
+            .map(|r| r.should_play)
+            .unwrap_or_else(|| self.playing())
     }
 
     /// The position to use when a track ends mid-seek. Rodio can report the
@@ -1749,14 +1799,17 @@ impl SuishoApp {
                 let r = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
                 if self.audio.is_loaded() {
                     let target = r as f64 * duration;
-                    // Preview only; actual seek happens on release.
-                    self.seek_hint = target;
+                    // Preview only; actual seek happens on release. Keep it
+                    // separate so a backward drag shows immediately and is never
+                    // persisted as playback position.
+                    self.drag_preview = Some(target);
                     self.lyrics_manual_until = 0.0;
                 }
             } else if resp.clicked() && !resp.dragged() {
                 let r = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
                 if self.audio.is_loaded() {
                     let target = r as f64 * duration;
+                    self.drag_preview = None;
                     self.seek_to(target, &ctx);
                 }
             }
@@ -1765,7 +1818,9 @@ impl SuishoApp {
             let target = resp
                 .interact_pointer_pos()
                 .map(|p| ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0) as f64 * duration)
+                .or(self.drag_preview)
                 .unwrap_or_else(|| self.seek_hint.clamp(0.0, duration));
+            self.drag_preview = None;
             self.seek_hint = target;
             self.seek_to(target, &ctx);
         }
@@ -3513,19 +3568,16 @@ impl SuishoApp {
     /// (for example a failed download or an audio device that would not open).
     /// Neither established that the saved offset was unusable, so keep it: a
     /// successful retry should resume where the session left off. A resume seek
-    /// that actually failed uses `failure_retry_playing` instead, which falls
-    /// back to zero.
+    /// that actually failed uses `retry_from` instead, which falls back to zero.
     fn failure_retry(&self) -> Option<PlayRequest> {
         self.last_play.clone()
     }
 
-    /// A retry for a failed resume keeps the play/pause intent the user last
-    /// chose (including a toggle made while the initial seek was in flight).
-    fn failure_retry_playing(&self, should_play: bool) -> Option<PlayRequest> {
-        self.last_play.clone().map(|mut req| {
-            req.resume = Some((0.0, should_play));
-            req
-        })
+    /// Build a retry from a specific request, overriding resume position/intent.
+    fn retry_from(req: &PlayRequest, position: f64, should_play: bool) -> Option<PlayRequest> {
+        let mut req = req.clone();
+        req.resume = Some((position, should_play));
+        Some(req)
     }
 
     fn retry_play(&mut self, ctx: &egui::Context) {
@@ -3722,6 +3774,7 @@ impl eframe::App for SuishoApp {
                         self.playback_error = Some(PlaybackFailure {
                             message: format!("Playback interrupted: {err}"),
                             retry,
+                            seek_failure: false,
                         });
                     }
                 }
@@ -3788,6 +3841,7 @@ impl eframe::App for SuishoApp {
                             self.playback_error = Some(PlaybackFailure {
                                 message: format!("Audio error: {e}"),
                                 retry,
+                                seek_failure: false,
                             });
                         }
                     }

@@ -865,12 +865,12 @@ impl StreamState {
         now < deadline
     }
 
-    /// Bytes arrived: clear the budget so the next stall gets a fresh window.
+    /// Bytes arrived or progress was made: clear the budget so the next stall
+    /// gets a fresh window. Callers that publish bytes should clear under the
+    /// same buffer lock as the append and notify after both.
     fn recovered(&self) {
         let mut b = self.buf.lock().unwrap();
-        if b.recover_until.take().is_some() {
-            self.cv.notify_all();
-        }
+        b.recover_until = None;
     }
 
     fn request_seek(&self, at: u64) {
@@ -1164,6 +1164,20 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
     const MAX_STALLED_RETRIES: u32 = 3;
     let mut pos: u64 = 0;
     let mut stalled_retries: u32 = 0;
+
+    let terminal_error =
+        |state: &StreamState, pos: &mut u64, stalled_retries: &mut u32, msg: String| -> bool {
+            // A newer seek supersedes an old request's terminal failure.
+            if let Some(at) = state.take_seek() {
+                state.clear_at(at);
+                *pos = at;
+                *stalled_retries = 0;
+                false
+            } else {
+                state.fail(msg);
+                true
+            }
+        };
     while !state.stop.load(Ordering::SeqCst) {
         if let Some(at) = state.take_seek() {
             state.clear_at(at);
@@ -1185,8 +1199,15 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                 // the offset and the bytes already buffered. Invalid range
                 // responses are rejected below, never retried as transport.
                 if pos == 0 || stalled_retries >= MAX_STALLED_RETRIES || !state.recovery_alive() {
-                    state.fail(format!("stream request failed: {e}"));
-                    return;
+                    if terminal_error(
+                        &state,
+                        &mut pos,
+                        &mut stalled_retries,
+                        format!("stream request failed: {e}"),
+                    ) {
+                        return;
+                    }
+                    continue;
                 }
                 stalled_retries += 1;
                 debug(format_args!(
@@ -1217,8 +1238,15 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
             if let Some(ut) = unsat_total {
                 if b.total_known && b.total != ut {
                     drop(b);
-                    state.fail("the audio server reported conflicting content lengths".to_owned());
-                    return;
+                    if terminal_error(
+                        &state,
+                        &mut pos,
+                        &mut stalled_retries,
+                        "the audio server reported conflicting content lengths".to_owned(),
+                    ) {
+                        return;
+                    }
+                    continue;
                 }
                 if !b.total_known {
                     // A 416's total must not be smaller than bytes already
@@ -1229,11 +1257,16 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                     let observed = b.base + b.bytes.len() as u64;
                     if ut < observed {
                         drop(b);
-                        state.fail(
+                        if terminal_error(
+                            &state,
+                            &mut pos,
+                            &mut stalled_retries,
                             "the audio server reported a total smaller than bytes received"
                                 .to_owned(),
-                        );
-                        return;
+                        ) {
+                            return;
+                        }
+                        continue;
                     }
                     b.total = ut;
                     b.total_known = true;
@@ -1262,16 +1295,37 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                 continue;
             }
             drop(b);
-            state.fail(format!("audio stream failed (HTTP {status})"));
-            return;
+            if terminal_error(
+                &state,
+                &mut pos,
+                &mut stalled_retries,
+                format!("audio stream failed (HTTP {status})"),
+            ) {
+                return;
+            }
+            continue;
         }
         if !(200..300).contains(&status) {
-            state.fail(format!("audio stream failed (HTTP {status})"));
-            return;
+            if terminal_error(
+                &state,
+                &mut pos,
+                &mut stalled_retries,
+                format!("audio stream failed (HTTP {status})"),
+            ) {
+                return;
+            }
+            continue;
         }
         if status == 200 && pos > 0 {
-            state.fail("the audio server ignored a range request".to_owned());
-            return;
+            if terminal_error(
+                &state,
+                &mut pos,
+                &mut stalled_retries,
+                "the audio server ignored a range request".to_owned(),
+            ) {
+                return;
+            }
+            continue;
         }
         // A partial (206) response's Content-Length is only this range, not the
         // whole file; the authoritative total comes from Content-Range. Only a
@@ -1291,8 +1345,15 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
         // A 206 for another offset would be appended at the wrong position;
         // refuse it rather than feeding the decoder mismatched bytes.
         if status == 206 && content_range.is_none() {
-            state.fail("the audio server returned a mismatched range".to_owned());
-            return;
+            if terminal_error(
+                &state,
+                &mut pos,
+                &mut stalled_retries,
+                "the audio server returned a mismatched range".to_owned(),
+            ) {
+                return;
+            }
+            continue;
         }
         let range_total = content_range.and_then(|r| r.total);
         let declared_end = content_range.map(|r| r.end);
@@ -1318,10 +1379,15 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                 if let Some(end) = declared_end {
                     if end >= b.total {
                         drop(b);
-                        state.fail(
+                        if terminal_error(
+                            &state,
+                            &mut pos,
+                            &mut stalled_retries,
                             "the audio server returned a range past the known length".to_owned(),
-                        );
-                        return;
+                        ) {
+                            return;
+                        }
+                        continue;
                     }
                 }
             }
@@ -1330,8 +1396,15 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
             if let Some(rt) = range_total {
                 if b.total_known && b.total != rt {
                     drop(b);
-                    state.fail("the audio server reported conflicting content lengths".to_owned());
-                    return;
+                    if terminal_error(
+                        &state,
+                        &mut pos,
+                        &mut stalled_retries,
+                        "the audio server reported conflicting content lengths".to_owned(),
+                    ) {
+                        return;
+                    }
+                    continue;
                 }
                 b.total = rt;
                 b.total_known = true;
@@ -1342,8 +1415,15 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                 // would hit the old total and report a premature EOF.
                 if b.total_known && b.total != total {
                     drop(b);
-                    state.fail("the audio server reported conflicting content lengths".to_owned());
-                    return;
+                    if terminal_error(
+                        &state,
+                        &mut pos,
+                        &mut stalled_retries,
+                        "the audio server reported conflicting content lengths".to_owned(),
+                    ) {
+                        return;
+                    }
+                    continue;
                 }
                 b.total = total;
                 b.total_known = true;
@@ -1388,10 +1468,15 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                         && declared_end.is_some_and(|end| pos > end);
                     if range_incomplete || file_incomplete || range_exhausted_unknown {
                         if !read_any {
-                            state.fail(
+                            if terminal_error(
+                                &state,
+                                &mut pos,
+                                &mut stalled_retries,
                                 "the audio server returned an empty range response".to_owned(),
-                            );
-                            return;
+                            ) {
+                                return;
+                            }
+                            break;
                         }
                         stalled_retries = 0;
                         state.recovered();
@@ -1430,10 +1515,33 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                 Ok(n) => {
                     if let Some(end) = declared_end {
                         if pos + n as u64 > end.saturating_add(1) {
-                            state.fail(
+                            if terminal_error(
+                                &state,
+                                &mut pos,
+                                &mut stalled_retries,
                                 "the audio server sent bytes beyond the declared range".to_owned(),
-                            );
-                            return;
+                            ) {
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                    let known_total = {
+                        let b = state.buf.lock().unwrap();
+                        b.total_known.then_some(b.total)
+                    };
+                    if let Some(total) = known_total {
+                        if pos + n as u64 > total {
+                            if terminal_error(
+                                &state,
+                                &mut pos,
+                                &mut stalled_retries,
+                                "the audio server sent bytes beyond the known file length"
+                                    .to_owned(),
+                            ) {
+                                return;
+                            }
+                            break;
                         }
                     }
                     if !read_any {
@@ -1445,8 +1553,11 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                         ));
                     }
                     stalled_retries = 0;
-                    state.recovered();
                     let mut b = state.buf.lock().unwrap();
+                    // Clear the recovery deadline under the same lock as the
+                    // append and notify after both, so a woken reader cannot
+                    // start a new deadline before these bytes are visible.
+                    b.recover_until = None;
                     if b.base + b.bytes.len() as u64 != pos {
                         b.base = pos;
                         b.bytes.clear();
@@ -1512,8 +1623,15 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                         || stalled_retries >= MAX_STALLED_RETRIES
                         || !state.recovery_alive()
                     {
-                        state.fail(format!("audio stream read failed: {e}"));
-                        return;
+                        if terminal_error(
+                            &state,
+                            &mut pos,
+                            &mut stalled_retries,
+                            format!("audio stream read failed: {e}"),
+                        ) {
+                            return;
+                        }
+                        break;
                     } else {
                         stalled_retries += 1;
                     }
