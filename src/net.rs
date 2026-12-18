@@ -867,36 +867,27 @@ impl StreamState {
         now < deadline
     }
 
-    /// Bytes arrived or progress was made: clear the budget so the next stall
-    /// gets a fresh window. Callers that publish bytes should clear under the
-    /// same buffer lock as the append and notify after both.
-    fn recovered(&self) {
-        let mut b = self.buf.lock().unwrap();
-        b.recover_until = None;
-    }
-
     fn request_seek(&self, at: u64) {
+        // Hold buf lock so seek admission is serialized with terminal error
+        // publication in the prefetch worker.
+        let _b = self.buf.lock().unwrap();
         self.seek_to.store(at, std::sync::atomic::Ordering::SeqCst);
-        self.cv.notify_all();
-    }
-
-    fn fail(&self, msg: String) {
-        let mut b = self.buf.lock().unwrap();
-        b.error = Some(msg);
         self.cv.notify_all();
     }
 
     fn add_sparse(&self, start: u64, data: Vec<u8>) {
         let end = start + data.len() as u64;
+        // Hold buf then sparse so EOF validation cannot observe a fragment
+        // before received_end reflects it.
+        let mut b = self.buf.lock().unwrap();
         let mut blocks = self.sparse.lock().unwrap();
         let at = blocks.partition_point(|b| b.start < start);
         blocks.insert(at, SparseBlock { start, data });
-        drop(blocks);
-        if let Ok(mut b) = self.buf.lock() {
-            if end > b.received_end {
-                b.received_end = end;
-            }
+        if end > b.received_end {
+            b.received_end = end;
         }
+        drop(blocks);
+        drop(b);
         self.cv.notify_all();
     }
 
@@ -1175,22 +1166,18 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
 
     let terminal_error =
         |state: &StreamState, pos: &mut u64, stalled_retries: &mut u32, msg: String| -> bool {
-            // A newer seek supersedes an old request's terminal failure.
-            if let Some(at) = state.take_seek() {
-                state.clear_at(at);
-                *pos = at;
-                *stalled_retries = 0;
-                return false;
-            }
-            // Commit the error only if no seek wins admission at the same time.
             let mut b = state.buf.lock().unwrap();
-            if let Some(at) = match state
+            // A newer seek supersedes an old request's terminal failure.
+            // Hold buf lock across admission and error publication so a seek
+            // cannot be admitted between the check and the error write.
+            let seek = match state
                 .seek_to
                 .swap(u64::MAX, std::sync::atomic::Ordering::SeqCst)
             {
                 u64::MAX => None,
                 at => Some(at),
-            } {
+            };
+            if let Some(at) = seek {
                 b.base = at;
                 b.bytes.clear();
                 b.complete = false;
@@ -1343,7 +1330,7 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
             }
             continue;
         }
-        if status == 200 && pos > 0 {
+        if pos > 0 && status != 206 {
             if terminal_error(
                 &state,
                 &mut pos,
@@ -1506,7 +1493,6 @@ fn prefetch(state: std::sync::Arc<StreamState>) {
                             break;
                         }
                         stalled_retries = 0;
-                        state.recovered();
                         debug(format_args!(
                             "{}: range body ended early at {pos}, requesting the rest",
                             state.id
@@ -1932,7 +1918,10 @@ impl std::io::Seek for HttpStream {
                 // The index fetch for this fragment did not arrive (a dropped
                 // connection); fall back to an ordinary range request.
                 retried = true;
+                drop(b);
                 self.state.request_seek(target);
+                b = self.state.buf.lock().unwrap();
+                continue;
             }
             let (next, _) = self
                 .state

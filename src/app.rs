@@ -1244,6 +1244,7 @@ impl SuishoApp {
             // neither is a confirmation that the target was reached.
             let started = std::time::Instant::now();
             let mut cancelled = false;
+            let mut timed_out_reported = false;
             let msg = loop {
                 match result_rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(msg) => break Some(msg),
@@ -1259,33 +1260,38 @@ impl SuishoApp {
                             // feedback channel so the worker is released.
                             let _ = coordinator_player
                                 .try_seek(std::time::Duration::from_secs_f64(target.max(0.0)));
-                            if cancelled {
+                            if cancelled || timed_out_reported {
                                 break None;
                             }
                             break Some(Msg::SeekError {
                                 generation,
                                 target,
-                                message: "seek timed out".to_owned(),
+                                message: "track ended before the seek completed".to_owned(),
                                 retire: true,
                             });
                         }
-                        if cancelled {
-                            // The seek was superseded, but the old player may
-                            // still be live. Keep cleanup active until the worker
-                            // returns or the player becomes empty; do not issue a
-                            // replacement seek on a live player.
+                        if cancelled || timed_out_reported {
+                            // The seek was superseded or already timed out, but
+                            // the old player may still be live. Keep cleanup
+                            // active until the worker returns or the player
+                            // becomes empty; do not issue a replacement seek on
+                            // a live player.
                             continue;
                         }
                         if started.elapsed() >= SEEK_WATCHDOG_TIMEOUT {
                             // A still-live player may apply its pending order when
-                            // bytes arrive. `retire` makes the UI drop that player
-                            // instead of letting it jump to the abandoned target.
-                            break Some(Msg::SeekError {
+                            // bytes arrive. Report the timeout once so the UI can
+                            // retire the player, then keep cleanup active until the
+                            // worker returns or the player becomes empty.
+                            timed_out_reported = true;
+                            let _ = tx.send(Msg::SeekError {
                                 generation,
                                 target,
                                 message: "seek timed out".to_owned(),
                                 retire: true,
                             });
+                            ctx.request_repaint();
+                            continue;
                         }
                     }
                 }
@@ -2401,8 +2407,11 @@ impl SuishoApp {
         if resp.changed() {
             // A new query has not run yet: don't keep the previous query's
             // “No results” copy on screen. Trimming means whitespace-only edits
-            // still refer to the same search.
-            if self.search.completed.as_deref() != Some(self.search.query.trim()) {
+            // still refer to the same search. Keep the completed query when it
+            // still identifies the results currently shown.
+            if self.search.completed.as_deref() != Some(self.search.query.trim())
+                && self.search.results.is_empty()
+            {
                 self.search.completed = None;
             }
         }
