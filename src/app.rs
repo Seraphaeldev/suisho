@@ -19,20 +19,37 @@ use egui::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
 const DESIGN_W: f32 = 1440.0;
 const DESIGN_H: f32 = 900.0;
+pub const MIN_WINDOW_SIZE: [f32; 2] = [960.0, 600.0];
 const SEARCH_ID: &str = "suisho-search";
 const MAX_THUMBS_INFLIGHT: usize = 6;
 const HISTORY_LIMIT: usize = 50;
+/// Upper bound for a single backend seek. `HttpStream::seek` itself times out
+/// after 8 s, so this only fires when rodio is truly wedged (e.g. its source
+/// ended between the last periodic check and the queue reaching zero). The
+/// timed-out request is retired here; the blocked worker is never waited on.
+const SEEK_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// `SUISHO_DEBUG=1` makes the app explain its timing on stderr.
 fn debug(args: std::fmt::Arguments<'_>) {
     if std::env::var_os("SUISHO_DEBUG").is_some() {
         eprintln!("suisho: {args}");
+    }
+}
+
+/// The decoder knows a file's real length; a cached hint can be stale. Use the
+/// same resolved duration for playback bounds and lyric timing so they agree.
+fn resolved_duration(reported: f64, decoded: f64) -> f64 {
+    if decoded > 0.0 {
+        decoded
+    } else {
+        reported
     }
 }
 
@@ -53,6 +70,40 @@ struct SearchState {
     results: Vec<Video>,
     busy: bool,
     error: Option<String>,
+    /// The query whose search has finished, so an empty result list can be
+    /// told apart from a search that was never run.
+    completed: Option<String>,
+    /// The query currently in flight, moved to `completed` only when results
+    /// actually arrive.
+    pending: Option<String>,
+}
+
+/// The inputs needed to run a play request again after it failed.
+#[derive(Clone)]
+struct PlayRequest {
+    id: String,
+    raw_title: String,
+    channel: String,
+    known: Option<SavedTrack>,
+    resume: Option<(f64, bool)>,
+}
+
+/// An initial resume seek still in flight. The request that started it is kept
+/// so a later play request cannot change the identity of its retry.
+struct ResumeSeek {
+    should_play: bool,
+    request: PlayRequest,
+}
+
+/// A playback failure that stays on screen until the user retries or dismisses
+/// it, instead of disappearing with a four-second toast.
+#[derive(Clone)]
+struct PlaybackFailure {
+    message: String,
+    retry: Option<PlayRequest>,
+    /// True when the failure came from a seek. A later successful seek on the
+    /// same player resolves it; a load failure for another track does not.
+    seek_failure: bool,
 }
 
 #[derive(Clone)]
@@ -95,6 +146,9 @@ struct ReadyTrack {
     source: TrackSource,
     /// `(position_secs, should_play)` when restoring the last session.
     resume: Option<(f64, bool)>,
+    /// The request this track was opened for, captured before a newer play
+    /// request can replace `last_play` while the resume seek is still running.
+    request: PlayRequest,
 }
 
 /// Where the audio for a ready track comes from: a finished cache file, or a
@@ -135,11 +189,20 @@ enum Msg {
         bytes: Option<Vec<u8>>,
     },
     SeekDone {
+        generation: u64,
         position: f64,
     },
-    SeekError(String),
+    SeekError {
+        generation: u64,
+        target: f64,
+        message: String,
+        /// True when the coordinator retired a seek whose backend order may
+        /// still be pending. The player must be retired so a late byte delivery
+        /// cannot apply that order and move active playback to the abandoned
+        /// target after the UI already restored the previous position.
+        retire: bool,
+    },
 }
-
 
 #[derive(Clone, Copy)]
 struct Canvas {
@@ -198,6 +261,9 @@ pub struct SuishoApp {
     thumb_pending: HashSet<String>,
     thumb_queue: VecDeque<String>,
     toast: Option<(String, f64)>,
+    /// The last play request, kept so a failure can offer “Try again”.
+    last_play: Option<PlayRequest>,
+    playback_error: Option<PlaybackFailure>,
 
     settings_open: bool,
     /// Set when settings opens, so the opening click cannot also dismiss the
@@ -215,13 +281,41 @@ pub struct SuishoApp {
 
     history: Vec<SavedTrack>,
     restore_pending: Option<PlaybackState>,
+    /// True while the saved session is being restored but has not loaded yet.
+    /// Exit must not overwrite that saved session with a placeholder track.
+    restore_in_flight: bool,
     last_persist: f64,
     /// A restored position that rodio has not reported yet because the sink is
     /// paused. Displayed (and persisted) until playback actually reaches it.
     seek_hint: f64,
+    /// The target shown while a seek slider is held, before the seek is
+    /// dispatched on release. Kept separately so dragging backwards previews
+    /// the new position without persisting it.
+    drag_preview: Option<f64>,
     /// A seek dispatched to the audio worker; the displayed position follows
     /// `seek_hint` until the worker reports success or failure.
     seek_pending: bool,
+    /// The confirmed position before the active seek, restored if it fails
+    /// because rodio can report the failed target as the current position.
+    seek_fallback: f64,
+    /// A seek target rodio reported even though the seek failed. The backend
+    /// position is not trusted again until it moves away from this value.
+    seek_failed_target: Option<f64>,
+    /// The newest seek requested while another was still in flight. Backend
+    /// seeks run one at a time so they cannot land out of user order.
+    queued_seek: Option<f64>,
+    /// An initial resume seek still in flight. Playback starts once the
+    /// off-thread seek reaches the requested offset, if that was the intent.
+    resume_seek: Option<ResumeSeek>,
+    /// Signals the in-flight seek's watchdog to release a worker blocked in
+    /// rodio's `try_seek` (e.g. when the player is replaced or stopped).
+    seek_cancel: Arc<AtomicBool>,
+    /// Last target sent to the backend, kept separate from the drag preview so
+    /// repeated keyboard steps build on it even if the backend reports late.
+    active_seek_target: Option<f64>,
+    /// Bumped whenever the player is replaced or stopped, so a late seek
+    /// completion from an earlier player is ignored.
+    playback_generation: u64,
     /// The track id whose natural end already triggered a failed auto-advance,
     /// so we don't retry the same transition on every frame.
     auto_advance_blocked_id: Option<String>,
@@ -268,6 +362,7 @@ impl SuishoApp {
         } else {
             View::Library
         };
+        let restore_in_flight = restore_pending.is_some();
 
         Self {
             audio: AudioEngine::new(cfg.volume),
@@ -279,6 +374,8 @@ impl SuishoApp {
                 results: Vec::new(),
                 busy: false,
                 error: None,
+                completed: None,
+                pending: None,
             },
             track: restored_track,
             lyrics: Lyrics::default(),
@@ -294,6 +391,8 @@ impl SuishoApp {
             thumb_pending: HashSet::new(),
             thumb_queue: VecDeque::new(),
             toast: None,
+            last_play: None,
+            playback_error: None,
             settings_open: false,
             settings_just_opened: false,
             key_input,
@@ -305,9 +404,18 @@ impl SuishoApp {
             lyrics_visible: true,
             history: Vec::new(),
             restore_pending,
+            restore_in_flight,
             last_persist: -100.0,
             seek_hint: 0.0,
+            drag_preview: None,
             seek_pending: false,
+            seek_fallback: 0.0,
+            seek_failed_target: None,
+            queued_seek: None,
+            resume_seek: None,
+            seek_cancel: Arc::new(AtomicBool::new(false)),
+            active_seek_target: None,
+            playback_generation: 0,
             auto_advance_blocked_id: None,
             lyrics_offset: 3.0,
             lyrics_manual_until: 0.0,
@@ -331,6 +439,10 @@ impl SuishoApp {
                 Msg::Results(v) => {
                     self.search.results = v;
                     self.search.busy = false;
+                    let pending = self.search.pending.take();
+                    // Only call it a finished query if the field still holds it;
+                    // otherwise the user typed something new while this ran.
+                    self.search.completed = pending.filter(|q| q == self.search.query.trim());
 
                     // Artwork is fetched separately so results appear instantly
                     // and the title cards fill in as thumbnails arrive. A small
@@ -348,6 +460,8 @@ impl SuishoApp {
                 Msg::SearchError(e) => {
                     self.search.busy = false;
                     self.search.error = Some(e);
+                    self.search.pending = None;
+                    self.search.completed = None;
                 }
                 Msg::Ytdlp(version) => {
                     self.ytdlp = version;
@@ -370,20 +484,34 @@ impl SuishoApp {
                         duration,
                         source,
                         resume,
+                        request,
                     } = *rt;
                     let (start, should_play) = resume.unwrap_or((0.0, true));
+                    // Start paused for a resume: the seek runs on a worker
+                    // thread, and nothing from offset zero should be heard
+                    // while it waits for the target bytes. Small saved offsets
+                    // are not seeked; start the clock at zero so they are not
+                    // reported as already played.
+                    let initial_play = if start > 0.5 { false } else { should_play };
                     let loaded = match source {
                         TrackSource::File(path) => {
-                            self.audio.load_at(&path, duration, start, should_play)
+                            self.audio.load_at(&path, duration, initial_play)
                         }
                         TrackSource::Stream { source, error } => {
                             let err = std::sync::Arc::new(move || error.error());
                             self.audio
-                                .load_source(source, duration, start, should_play, Some(err))
+                                .load_source(source, duration, initial_play, Some(err))
                         }
                     };
                     match loaded {
                         Ok(()) => {
+                            // A new player invalidates any seek still running on
+                            // the previous one. A restoration is only complete
+                            // once its initial seek confirms the saved offset.
+                            self.invalidate_seek();
+                            if start <= 0.5 {
+                                self.restore_in_flight = false;
+                            }
                             // Commit the new track only after audio is actually ready.
                             if let Some(prev) = &self.track {
                                 if prev.id != id {
@@ -394,15 +522,32 @@ impl SuishoApp {
                                     }
                                 }
                             }
-                            self.seek_hint = if start > 0.5 { start } else { 0.0 };
+                            let initial_pos = if start > 0.5 { start } else { 0.0 };
+                            self.seek_hint = initial_pos;
+                            self.seek_fallback = initial_pos;
+                            self.seek_failed_target = None;
+                            self.queued_seek = None;
+                            self.active_seek_target = None;
+                            self.resume_seek = None;
                             self.seek_pending = false;
                             self.auto_advance_blocked_id = None;
-                            self.clock_base = start.max(0.0);
+                            self.drag_preview = None;
+                            self.clock_base = initial_pos;
                             self.clock_started = if self.audio.is_paused() {
                                 None
                             } else {
                                 Some(std::time::Instant::now())
                             };
+                            if start > 0.5 {
+                                // Seek to the resume offset on a worker thread.
+                                // The HTTP seek can wait for the target bytes,
+                                // so it must never run on the UI thread.
+                                self.resume_seek = Some(ResumeSeek {
+                                    should_play,
+                                    request,
+                                });
+                                self.dispatch_seek(start, ctx);
+                            }
                             self.track = Some(Track {
                                 id: id.clone(),
                                 title,
@@ -420,6 +565,7 @@ impl SuishoApp {
                             self.lyrics_manual_until = 0.0;
                             self.loading_status.clear();
                             self.loading = None;
+                            self.playback_error = None;
                             debug(format_args!(
                                 "{id}: playing from {start:.1}s (stream={})",
                                 self.audio.is_streaming()
@@ -430,8 +576,18 @@ impl SuishoApp {
                         Err(e) => {
                             self.loading = None;
                             self.loading_status.clear();
-                            // Keep the current track intact if one was playing.
-                            self.toast(format!("Audio error: {e}"), now);
+                            // No player was installed, so this load never
+                            // replaced the saved session. Keep `restore_in_flight`
+                            // set until a successful load commits a new session;
+                            // otherwise exit would overwrite the saved track and
+                            // offset with a paused, zero-position placeholder.
+                            // Keep the current track intact if one was playing,
+                            // and keep the failure visible until it is handled.
+                            self.playback_error = Some(PlaybackFailure {
+                                message: format!("Audio error: {e}"),
+                                retry: self.failure_retry(),
+                                seek_failure: false,
+                            });
                         }
                     }
                 }
@@ -452,31 +608,119 @@ impl SuishoApp {
                 Msg::PlayError(e) => {
                     self.loading = None;
                     self.loading_status.clear();
-                    self.toast(e, now);
+                    self.playback_error = Some(PlaybackFailure {
+                        message: e,
+                        retry: self.failure_retry(),
+                        seek_failure: false,
+                    });
                 }
-                Msg::SeekDone { position } => {
+                Msg::SeekDone {
+                    generation,
+                    position,
+                } => {
+                    if generation != self.playback_generation {
+                        continue;
+                    }
                     self.seek_pending = false;
                     self.seek_hint = position;
+                    self.seek_fallback = position;
+                    self.seek_failed_target = None;
                     self.clock_base = position;
+                    if let Some(resume) = self.resume_seek.take() {
+                        // The initial resume seek reached its offset; the
+                        // saved session is now safe to overwrite.
+                        self.restore_in_flight = false;
+                        if resume.should_play {
+                            self.audio.play();
+                        }
+                    }
                     if !self.audio.is_paused() {
                         self.clock_started = Some(std::time::Instant::now());
                     }
+                    // A successful seek resolves a previous seek failure for this
+                    // same player. Do not clear a load failure for another track.
+                    if self.playback_error.as_ref().is_some_and(|f| f.seek_failure) {
+                        self.playback_error = None;
+                    }
                     self.save_last();
+                    if let Some(next) = self.queued_seek.take() {
+                        self.dispatch_seek(next, ctx);
+                    }
                 }
-                Msg::SeekError(e) => {
+                Msg::SeekError {
+                    generation,
+                    target,
+                    message: e,
+                    retire,
+                } => {
+                    if generation != self.playback_generation {
+                        continue;
+                    }
                     self.seek_pending = false;
-                    // Keep the real playback position; don't persist the failed target.
-                    self.seek_hint = 0.0;
-                    let base = self.audio.position();
-                    if base > 0.05 {
-                        self.clock_base = base;
-                        if !self.audio.is_paused() {
-                            self.clock_started = Some(std::time::Instant::now());
-                        }
+                    let retire_was_playing = retire && self.playing();
+                    if retire {
+                        // The backend order is still pending on this player.
+                        // Drop the active handle so a late byte delivery cannot
+                        // apply it and jump playback to the abandoned target;
+                        // the retry below rebuilds from the confirmed position.
+                        self.audio.stop();
+                    }
+                    // Rodio can report the failed target as the current
+                    // position, so recover to the last confirmed position
+                    // instead of trusting `audio.position()` here.
+                    self.seek_failed_target = Some(target);
+                    self.seek_hint = self.seek_fallback;
+                    self.clock_base = self.seek_fallback;
+                    self.clock_started = if self.audio.is_paused() {
+                        None
                     } else {
-                        // Backend position unknown; keep existing clock as-is.
+                        Some(std::time::Instant::now())
+                    };
+                    if let Some(resume) = self.resume_seek.take() {
+                        // The saved offset was never reached. Keep it out of
+                        // the runtime fallback and the next persisted session.
+                        self.restore_in_flight = false;
+                        self.seek_hint = 0.0;
+                        self.seek_fallback = 0.0;
+                        self.clock_base = 0.0;
+                        // Keep the failed-target marker: rodio can still read
+                        // the rejected offset, and `confirmed_position` must go
+                        // on rejecting it until the backend moves away.
+                        // Do not overwrite a newer explicit load failure (e.g. a
+                        // failed replacement request) that is still on screen.
+                        if self.playback_error.as_ref().is_none_or(|f| f.seek_failure) {
+                            self.playback_error = Some(PlaybackFailure {
+                                message: format!("Could not resume playback: {e}"),
+                                // Retry the track this seek belonged to. A newer
+                                // play request may have replaced `last_play`.
+                                retry: Self::retry_from(&resume.request, 0.0, resume.should_play),
+                                seek_failure: true,
+                            });
+                        }
+                    }
+                    if retire && self.playback_error.is_none() {
+                        // The player was dropped while a backend seek was still
+                        // pending. Give the user a retry that resumes from the
+                        // confirmed position instead of leaving a stopped track
+                        // whose Play button would restart at zero.
+                        let fallback = self.seek_fallback;
+                        let retry = self.track.as_ref().map(|t| PlayRequest {
+                            id: t.id.clone(),
+                            raw_title: String::new(),
+                            channel: t.artist.clone(),
+                            known: Some(t.saved()),
+                            resume: Some((fallback, retire_was_playing)),
+                        });
+                        self.playback_error = Some(PlaybackFailure {
+                            message: format!("Playback interrupted: {e}"),
+                            retry,
+                            seek_failure: true,
+                        });
                     }
                     self.toast(format!("Seek failed: {e}"), now);
+                    if let Some(next) = self.queued_seek.take() {
+                        self.dispatch_seek(next, ctx);
+                    }
                 }
                 Msg::Progress {
                     id,
@@ -552,6 +796,8 @@ impl SuishoApp {
         };
         self.search.busy = true;
         self.search.error = None;
+        self.search.completed = None;
+        self.search.pending = Some(query.clone());
         self.view = View::Library;
         self.lib_tab = LibTab::Search;
 
@@ -599,6 +845,15 @@ impl SuishoApp {
         if self.loading.is_some() {
             return;
         }
+        let request = PlayRequest {
+            id: id.clone(),
+            raw_title: raw_title.clone(),
+            channel: channel.clone(),
+            known: known.clone(),
+            resume,
+        };
+        self.last_play = Some(request.clone());
+        self.playback_error = None;
         self.auto_advance_blocked_id = None;
         self.loading = Some(id.clone());
         self.loading_status = "Resolving audio…".to_owned();
@@ -616,6 +871,7 @@ impl SuishoApp {
         let cache = config::cache_dir();
         let duration_hint = known.as_ref().map(|k| k.duration).unwrap_or(0.0);
         let id_for_progress = id.clone();
+        let request_for_track = request.clone();
         std::thread::spawn(move || {
             // Resolve cleaned metadata before the network work so lyrics can be
             // looked up in parallel with the download.
@@ -662,13 +918,21 @@ impl SuishoApp {
                 // A song that was downloaded before starts instantly, even
                 // offline, so keep that fast path.
                 if let Some((path, len)) = net::cached_audio(&cache, &dl_id) {
-                    let decodable = std::fs::File::open(&path)
+                    let decoded = std::fs::File::open(&path)
                         .ok()
-                        .and_then(|f| rodio::Decoder::try_from(f).ok())
-                        .is_some();
-                    if decodable {
+                        .and_then(|f| rodio::Decoder::try_from(f).ok());
+                    if let Some(decoder) = decoded {
+                        // The decoder knows the cached file's real duration even
+                        // when the caller had no hint, so plain lyrics can still
+                        // be estimated against it.
+                        let decoded_dur = rodio::Source::total_duration(&decoder)
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(0.0);
                         report(len, len, "cached");
-                        return Ok((TrackSource::File(path), duration_hint));
+                        return Ok((
+                            TrackSource::File(path),
+                            resolved_duration(duration_hint, decoded_dur),
+                        ));
                     }
                     let _ = std::fs::remove_file(&path);
                 }
@@ -676,11 +940,18 @@ impl SuishoApp {
                     net::open_stream(&dl_id, duration_hint, |stage| report(0, 0, stage))?;
                 let stream_error = http.error_handle();
                 let total = http.byte_len();
+                if total == 0 {
+                    // Symphonia's MP4 reader treats a seekable source with no
+                    // byte length as a fatal init error, which Rodio turns into
+                    // a panic. A buffered prefix is not a length. Let the full
+                    // download fallback below provide a seekable local file.
+                    anyhow::bail!("the audio stream did not report its length");
+                }
                 let decoder = rodio::Decoder::builder()
                     .with_data(http)
-                    .with_byte_len(total)
                     .with_hint("m4a")
                     .with_coarse_seek(true)
+                    .with_byte_len(total)
                     .build()
                     .map_err(|e| anyhow::anyhow!("decode audio stream: {e}"))?;
                 let decoded = rodio::Source::total_duration(&decoder)
@@ -691,7 +962,7 @@ impl SuishoApp {
                         source: Box::new(decoder),
                         error: stream_error,
                     },
-                    duration.max(decoded),
+                    resolved_duration(duration, decoded),
                 ))
             };
 
@@ -713,7 +984,20 @@ impl SuishoApp {
                 net::download_audio(&cache, &dl_id, duration_hint, |done, total, stage| {
                     report(done, total, stage)
                 })
-                .map(|(path, duration)| (TrackSource::File(path), duration))
+                .map(|(path, duration)| {
+                    // The downloader may have no duration from yt-dlp. Probe the
+                    // file so plain lyrics still get estimated against it.
+                    let decoded = std::fs::File::open(&path)
+                        .ok()
+                        .and_then(|f| rodio::Decoder::try_from(f).ok())
+                        .and_then(|d| rodio::Source::total_duration(&d))
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    (
+                        TrackSource::File(path),
+                        resolved_duration(duration, decoded),
+                    )
+                })
                 .map_err(|e| anyhow::anyhow!("{stream_err:#}; full download also failed: {e:#}"))
             });
 
@@ -725,6 +1009,8 @@ impl SuishoApp {
                         (position.max(0.0), should_play)
                     }
                 });
+                let mut request = request_for_track;
+                request.resume = resume;
                 Ok(ReadyTrack {
                     id,
                     title,
@@ -733,6 +1019,7 @@ impl SuishoApp {
                     duration,
                     source,
                     resume,
+                    request,
                 })
             });
 
@@ -828,7 +1115,11 @@ impl SuishoApp {
             return;
         }
         if self.audio.is_loaded() {
-            if self.audio.is_paused() {
+            if let Some(pending) = self.resume_seek.as_mut() {
+                // The source is paused only until the initial seek lands.
+                // Toggle the intent without starting playback from offset zero.
+                pending.should_play = !pending.should_play;
+            } else if self.audio.is_paused() {
                 let base = self.confirmed_position();
                 self.audio.play();
                 self.clock_base = base;
@@ -850,6 +1141,7 @@ impl SuishoApp {
     }
 
     fn open_library(&mut self) {
+        self.drag_preview = None;
         self.view = View::Library;
     }
 
@@ -861,24 +1153,152 @@ impl SuishoApp {
     }
 
     fn seek_to(&mut self, target: f64, ctx: &egui::Context) {
-        if !self.audio.is_loaded() {
+        // Rodio silently no-ops a seek on a player whose source already ended;
+        // accepting it would save a position playback never reached.
+        if !self.audio.is_loaded() || !self.audio.has_source() {
             return;
         }
+        let target = target.max(0.0);
+        // Only one backend seek may be in flight: rodio keeps a single pending
+        // seek slot, so two quick requests could otherwise apply out of order.
+        // A newer request replaces any queued one.
+        if self.seek_pending {
+            self.queued_seek = Some(target);
+            return;
+        }
+        self.dispatch_seek(target, ctx);
+    }
+
+    /// Invalidate a seek on the current player. Bumping the generation makes a
+    /// late result ignorable; signalling the cancel flag also releases a worker
+    /// that rodio left blocked in `try_seek` when the source ended or the
+    /// player was replaced.
+    fn invalidate_seek(&mut self) {
+        self.seek_cancel.store(true, Ordering::SeqCst);
+        self.playback_generation = self.playback_generation.wrapping_add(1);
+    }
+
+    fn dispatch_seek(&mut self, target: f64, ctx: &egui::Context) {
         let Some(player) = self.audio.player_handle() else {
             return;
         };
-        // Show the requested position immediately; it will be corrected on error.
-        self.seek_hint = target.max(0.0);
+        // Capture the position before clearing the failed-target marker: if a
+        // previous seek failed, rodio may still report its target, and the
+        // fallback must not be that value.
+        self.seek_hint = target;
+        self.active_seek_target = Some(target);
+        self.seek_fallback = self.confirmed_position();
+        self.seek_failed_target = None;
         self.seek_pending = true;
         self.lyrics_manual_until = 0.0;
+        let generation = self.playback_generation;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        // One cancel flag per seek. Replacing or stopping the player retires
+        // this request before its deadline without touching the blocked API.
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.seek_cancel = cancel.clone();
         std::thread::spawn(move || {
-            let msg = match crate::audio::seek_player(&player, target) {
-                Ok(()) => Msg::SeekDone { position: target.max(0.0) },
-                Err(e) => Msg::SeekError(format!("{e:#}")),
+            let (result_tx, result_rx) = channel::<Msg>();
+
+            // Rodio keeps a single pending seek order and blocks in `try_seek`
+            // until the audio thread consumes it. If the source ends first, no
+            // periodic access runs to consume it and `try_seek` never returns.
+            // Run it on a worker whose result is only delivered by the
+            // coordinator below; a late result from a retired request goes to
+            // a closed channel and is discarded.
+            let coordinator_player = player.clone();
+            let worker_tx = result_tx.clone();
+            std::thread::spawn(move || {
+                let msg = match crate::audio::seek_player(&player, target) {
+                    Ok(()) if player.len() == 0 => {
+                        // The source ended while the seek was in flight. Rodio
+                        // no-ops seeks on an empty player, so do not publish a
+                        // target that playback never actually reached.
+                        Msg::SeekError {
+                            generation,
+                            target,
+                            message: "track ended before the seek completed".to_owned(),
+                            retire: false,
+                        }
+                    }
+                    Ok(()) => Msg::SeekDone {
+                        generation,
+                        position: target,
+                    },
+                    Err(e) => Msg::SeekError {
+                        generation,
+                        target,
+                        message: format!("{e:#}"),
+                        retire: false,
+                    },
+                };
+                let _ = worker_tx.send(msg);
+            });
+            drop(result_tx);
+
+            // Enforce the deadline here, outside the blocked backend call.
+            // Calling `try_seek` from this thread would wait on the same mutex
+            // the audio thread holds while the source is stalled, and rodio
+            // reports `Ok` when a replacement closes the feedback channel —
+            // neither is a confirmation that the target was reached.
+            let started = std::time::Instant::now();
+            let mut cancelled = false;
+            let mut timed_out_reported = false;
+            let msg = loop {
+                match result_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(msg) => break Some(msg),
+                    Err(RecvTimeoutError::Disconnected) => break None,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let ended = coordinator_player.len() == 0;
+                        cancelled = cancelled || cancel.load(Ordering::SeqCst);
+                        if ended {
+                            // Rodio will never consume the worker's pending
+                            // order now that its source is gone. Installing a
+                            // replacement on this *ended* player returns
+                            // immediately and drops the old order, closing the
+                            // feedback channel so the worker is released.
+                            let _ = coordinator_player
+                                .try_seek(std::time::Duration::from_secs_f64(target.max(0.0)));
+                            if cancelled || timed_out_reported {
+                                break None;
+                            }
+                            break Some(Msg::SeekError {
+                                generation,
+                                target,
+                                message: "track ended before the seek completed".to_owned(),
+                                retire: true,
+                            });
+                        }
+                        if cancelled || timed_out_reported {
+                            // The seek was superseded or already timed out, but
+                            // the old player may still be live. Keep cleanup
+                            // active until the worker returns or the player
+                            // becomes empty; do not issue a replacement seek on
+                            // a live player.
+                            continue;
+                        }
+                        if started.elapsed() >= SEEK_WATCHDOG_TIMEOUT {
+                            // A still-live player may apply its pending order when
+                            // bytes arrive. Report the timeout once so the UI can
+                            // retire the player, then keep cleanup active until the
+                            // worker returns or the player becomes empty.
+                            timed_out_reported = true;
+                            let _ = tx.send(Msg::SeekError {
+                                generation,
+                                target,
+                                message: "seek timed out".to_owned(),
+                                retire: true,
+                            });
+                            ctx.request_repaint();
+                            continue;
+                        }
+                    }
+                }
             };
-            let _ = tx.send(msg);
+            if let Some(msg) = msg {
+                let _ = tx.send(msg);
+            }
             ctx.request_repaint();
         });
     }
@@ -889,12 +1309,26 @@ impl SuishoApp {
             Some(at) => self.clock_base + at.elapsed().as_secs_f64(),
             None => self.clock_base,
         };
+        // Rodio writes the requested target into its position even when the
+        // seek fails; don't trust a reading that is still sitting on it.
+        if let Some(target) = self.seek_failed_target {
+            if (pos - target).abs() <= 1.0 {
+                return wall;
+            }
+        }
         // Trust backend position when it reports progress; fall back to wall clock
         // only when backend stays at 0 (some streaming sources report no position).
-        if pos > 0.05 { pos } else { wall }
+        if pos > 0.05 {
+            pos
+        } else {
+            wall
+        }
     }
 
     fn position(&self) -> f64 {
+        if let Some(preview) = self.drag_preview {
+            return preview;
+        }
         let effective = self.confirmed_position();
         // During an active seek, show the requested target (including backward seeks).
         // For restore hints (not pending), only use hint while backend is behind.
@@ -919,16 +1353,50 @@ impl SuishoApp {
         self.audio.is_loaded() && !self.audio.is_paused()
     }
 
+    /// The state a play/pause control should show. During a restore the backend
+    /// is paused only until the initial seek lands, and activating the control
+    /// toggles the saved intent rather than the backend — so the icon, tooltip,
+    /// and accessible label must follow that intent. The clock and periodic
+    /// saves keep using `playing()`, the real backend state.
+    fn wants_play(&self) -> bool {
+        self.resume_seek
+            .as_ref()
+            .map(|r| r.should_play)
+            .unwrap_or_else(|| self.playing())
+    }
+
+    /// The position to use when a track ends mid-seek. Rodio can report the
+    /// requested target before the coordinator confirms or rejects the seek;
+    /// an interruption retry or a stopped session must keep the pre-seek
+    /// position instead. Once the seek is settled, use the confirmed position.
+    fn end_position(&self) -> f64 {
+        if self.seek_pending {
+            self.seek_fallback
+        } else {
+            self.confirmed_position()
+        }
+    }
+
     /// Write the current track and position into the config. Called on track
     /// changes, play/pause, and every few seconds while playing.
     fn save_last(&mut self) {
+        // A restoration that has not confirmed its initial seek must not
+        // replace the saved session with a paused, pre-seek placeholder.
+        if self.restore_in_flight {
+            return;
+        }
         let Some(track) = &self.track else {
             return;
         };
         let position = if self.seek_pending {
-            self.confirmed_position()
+            // A seek still in flight may fail and leave the target in the
+            // backend; save the position playing before it instead.
+            self.seek_fallback
         } else {
-            self.position()
+            // `position()` includes the live drag preview. A periodic save or
+            // exit while the pointer is held must not persist a target the
+            // user has not committed.
+            self.confirmed_position()
         };
         let playing = self.audio.is_loaded() && !self.audio.is_paused();
         self.cfg.last = Some(PlaybackState {
@@ -967,8 +1435,11 @@ impl SuishoApp {
             );
         }
 
-        // Backdrop / shade: black 18% at the top to 42% at the bottom.
-        theme::vgrad(&p, screen, black(0.18), black(0.42));
+        // Backdrop / shade: black 52% at the top to 68% at the bottom. A light
+        // cover under the old 18–42% shade dropped small white text to about
+        // 2:1, so the stage is scrimmed enough for AA contrast while the
+        // blurred artwork still shows through.
+        theme::vgrad(&p, screen, black(0.52), black(0.68));
         // Extra calm at the very top so the window controls read cleanly.
         let top = Rect::from_min_size(
             screen.min,
@@ -1053,7 +1524,10 @@ impl SuishoApp {
 
         // Resize grip in the bottom-right corner.
         let grip = Rect::from_min_max(c.p(1418.0, 878.0), c.p(1436.0, 896.0));
-        let g = ui.interact(grip, Id::unique("resize-grip"), Sense::drag());
+        let g = ui
+            .interact(grip, Id::unique("resize-grip"), Sense::drag())
+            .on_hover_text("Resize window — drag or use the arrow keys");
+        g.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Resize window"));
         if g.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
         }
@@ -1062,7 +1536,49 @@ impl SuishoApp {
                 egui::viewport::ResizeDirection::SouthEast,
             ));
         }
+        if g.has_focus() {
+            // Arrow keys resize the window instead of moving focus away; Tab
+            // still leaves the grip.
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    g.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            let delta = ui.input(|i| {
+                let mut delta = Vec2::ZERO;
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    delta.x += 32.0;
+                }
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    delta.x -= 32.0;
+                }
+                if i.key_pressed(egui::Key::ArrowDown) {
+                    delta.y += 32.0;
+                }
+                if i.key_pressed(egui::Key::ArrowUp) {
+                    delta.y -= 32.0;
+                }
+                delta
+            });
+            if delta != Vec2::ZERO {
+                // The filter above only takes effect from the next frame, so
+                // cancel navigation now or the same arrow also moves focus.
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                let size = ctx.content_rect().size() + delta;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    size.max(Vec2::new(MIN_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1])),
+                ));
+            }
+        }
         let gp = ui.painter();
+        if g.has_focus() {
+            theme::focus_ring(gp, grip, c.f(4.0));
+        }
         for i in 0..3 {
             let off = c.f(4.0 + i as f32 * 4.0);
             theme::line(
@@ -1192,7 +1708,7 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             theme::truncate(&p, &title, title_font.clone(), c.f(max_w)),
             title_font,
-            if idle { white(0.55) } else { theme::WHITE },
+            if idle { white(0.70) } else { theme::WHITE },
         );
 
         let artist_font = theme::font(c.f(20.0), Weight::Regular);
@@ -1201,7 +1717,7 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             theme::truncate(&p, &artist, artist_font.clone(), c.f(max_w)),
             artist_font,
-            white(if idle { 0.38 } else { 0.60 }),
+            white(if idle { 0.62 } else { 0.72 }),
         );
 
         // Favourite — reflects the persisted list for the current track.
@@ -1288,7 +1804,12 @@ impl SuishoApp {
                 d
             });
             if step != 0.0 && duration > 0.0 && self.audio.is_loaded() {
-                let target = (pos + step).clamp(0.0, duration);
+                let confirmed = self.confirmed_position();
+                let active = self
+                    .active_seek_target
+                    .filter(|t| self.seek_pending || (confirmed - *t).abs() <= 1.0);
+                let base = self.queued_seek.or(active).unwrap_or(confirmed);
+                let target = (base + step).clamp(0.0, duration);
                 self.seek_to(target, &ctx);
             }
         }
@@ -1297,20 +1818,29 @@ impl SuishoApp {
                 let r = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
                 if self.audio.is_loaded() {
                     let target = r as f64 * duration;
-                    // Preview only; actual seek happens on release.
-                    self.seek_hint = target;
+                    // Preview only; actual seek happens on release. Keep it
+                    // separate so a backward drag shows immediately and is never
+                    // persisted as playback position.
+                    self.drag_preview = Some(target);
                     self.lyrics_manual_until = 0.0;
                 }
             } else if resp.clicked() && !resp.dragged() {
                 let r = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
                 if self.audio.is_loaded() {
                     let target = r as f64 * duration;
+                    self.drag_preview = None;
                     self.seek_to(target, &ctx);
                 }
             }
         }
         if resp.drag_stopped() && self.audio.is_loaded() && duration > 0.0 {
-            let target = self.seek_hint.clamp(0.0, duration);
+            let target = resp
+                .interact_pointer_pos()
+                .map(|p| ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0) as f64 * duration)
+                .or(self.drag_preview)
+                .unwrap_or_else(|| self.seek_hint.clamp(0.0, duration));
+            self.drag_preview = None;
+            self.seek_hint = target;
             self.seek_to(target, &ctx);
         }
 
@@ -1319,14 +1849,14 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             fmt_time(pos),
             theme::font(c.f(13.0), Weight::Medium),
-            white(0.60),
+            white(0.72),
         );
         p.text(
             c.p(600.0, 669.0),
             Align2::RIGHT_TOP,
             format!("-{}", fmt_time((duration - pos).max(0.0))),
             theme::font(c.f(13.0), Weight::Medium),
-            white(0.60),
+            white(0.72),
         );
     }
 
@@ -1363,12 +1893,12 @@ impl SuishoApp {
         let play_hit = Rect::from_center_size(play_c, Vec2::splat(c.f(58.0)));
         let play_resp = ui
             .interact(play_hit, Id::unique("play"), Sense::click())
-            .on_hover_text(if self.playing() { "Pause" } else { "Play" });
+            .on_hover_text(if self.wants_play() { "Pause" } else { "Play" });
         play_resp.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::Role::Button,
                 true,
-                if self.playing() { "Pause" } else { "Play" },
+                if self.wants_play() { "Pause" } else { "Play" },
             )
         });
         if play_resp.hovered() {
@@ -1380,7 +1910,7 @@ impl SuishoApp {
         theme::icon(
             &p,
             Rect::from_center_size(play_c, Vec2::splat(c.f(48.0))),
-            if self.playing() {
+            if self.wants_play() {
                 Icon::Pause
             } else {
                 Icon::Play
@@ -1424,6 +1954,7 @@ impl SuishoApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn transport_button(
         &self,
         ui: &mut Ui,
@@ -1439,8 +1970,17 @@ impl SuishoApp {
             .interact(hit, Id::unique(("transport", id)), Sense::click())
             .on_hover_text(label);
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
-        if resp.hovered() {
-            ui.painter().circle_filled(center, size * 0.62, white(0.10));
+        // Active transport controls get the same visible fill as glass_button,
+        // so shuffle and repeat are readable without hovering.
+        let fill = if active {
+            0.28
+        } else if resp.hovered() {
+            0.10
+        } else {
+            0.0
+        };
+        if fill > 0.0 {
+            ui.painter().circle_filled(center, size * 0.62, white(fill));
         }
         if resp.has_focus() {
             theme::focus_ring(ui.painter(), hit, hit.width() * 0.5);
@@ -1549,7 +2089,7 @@ impl SuishoApp {
                     Align2::CENTER_CENTER,
                     format!("Looking up lyrics{dots}"),
                     theme::font(c.f(20.0), Weight::Medium),
-                    white(0.52),
+                    white(0.62),
                 );
                 return;
             }
@@ -1563,9 +2103,13 @@ impl SuishoApp {
             p.text(
                 panel.center() + Vec2::new(0.0, c.f(22.0)),
                 Align2::CENTER_CENTER,
-                "Search a song and Suisho will look it up on LRCLIB.",
+                if self.track.is_some() {
+                    "No lyrics to show for this track."
+                } else {
+                    "Search a song and Suisho will look it up on LRCLIB."
+                },
                 theme::font(c.f(15.0), Weight::Regular),
-                white(0.42),
+                white(0.60),
             );
             return;
         }
@@ -1661,7 +2205,6 @@ impl SuishoApp {
         self.library_search(ui, ctx, c);
         self.library_results(ui, ctx, c, now);
         self.library_player_card(ui, ctx, c, now);
-        self.library_info_card(ui, c, now);
     }
 
     fn library_header(&mut self, ui: &mut Ui, c: Canvas) {
@@ -1698,7 +2241,7 @@ impl SuishoApp {
 
         let key_ok = self.cfg.key().is_some();
         let label = if key_ok {
-            "YouTube connected"
+            "API key configured"
         } else {
             "Add API key"
         };
@@ -1707,7 +2250,7 @@ impl SuishoApp {
         let resp = ui
             .interact(chip, Id::unique("key-chip"), Sense::click())
             .on_hover_text(if key_ok {
-                "YouTube Data API key saved — open settings"
+                "YouTube Data API key configured — open settings"
             } else {
                 "Add a YouTube Data API key to search"
             });
@@ -1748,7 +2291,7 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             "S U I S H O",
             theme::font(c.f(11.0), Weight::Semi),
-            white(0.44),
+            white(0.80),
         );
 
         let hero_font = theme::font(c.f(84.0), Weight::Bold);
@@ -1767,7 +2310,7 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             "Search YouTube, play instantly, and read every word.",
             theme::font(c.f(20.0), Weight::Regular),
-            white(0.58),
+            white(0.70),
         );
     }
 
@@ -1819,7 +2362,7 @@ impl SuishoApp {
                 Align2::CENTER_CENTER,
                 label,
                 theme::font(c.f(12.0), Weight::Medium),
-                white(if selected { 0.92 } else { 0.52 }),
+                white(if selected { 0.92 } else { 0.68 }),
             );
             if resp.clicked() {
                 self.lib_tab = tab;
@@ -1840,7 +2383,7 @@ impl SuishoApp {
                 Vec2::splat(c.f(22.0)),
             ),
             Icon::Search,
-            white(0.55),
+            white(0.68),
             1.8,
         );
 
@@ -1852,7 +2395,7 @@ impl SuishoApp {
             text_rect,
             egui::TextEdit::singleline(&mut self.search.query)
                 .id(Id::unique(SEARCH_ID))
-                .hint_text(RichText::new("Search YouTube — song, artist, album").color(white(0.38)))
+                .hint_text(RichText::new("Search YouTube — song, artist, album").color(white(0.72)))
                 .frame(egui::Frame::NONE)
                 .text_color(theme::WHITE)
                 .desired_width(text_rect.width())
@@ -1860,6 +2403,17 @@ impl SuishoApp {
         );
         if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.start_search(ctx);
+        }
+        if resp.changed() {
+            // A new query has not run yet: don't keep the previous query's
+            // “No results” copy on screen. Trimming means whitespace-only edits
+            // still refer to the same search. Keep the completed query when it
+            // still identifies the results currently shown.
+            if self.search.completed.as_deref() != Some(self.search.query.trim())
+                && self.search.results.is_empty()
+            {
+                self.search.completed = None;
+            }
         }
         if resp.gained_focus() {
             self.search.error = None;
@@ -1901,6 +2455,10 @@ impl SuishoApp {
             let card = c.r(72.0, 402.0, 836.0, 108.0);
             p.rect_filled(card, CornerRadius::same(c.f(18.0) as u8), white(0.06));
             theme::outline(&p, card, c.f(18.0), white(0.10), c.f(1.0).max(1.0));
+            // The detail line is cut to fit; hovering the card reveals the full
+            // API or network error instead of losing it.
+            ui.interact(card, Id::unique("search-error-detail"), Sense::hover())
+                .on_hover_text(err.clone());
             p.text(
                 c.p(96.0, 426.0),
                 Align2::LEFT_TOP,
@@ -1922,7 +2480,7 @@ impl SuishoApp {
                     c.f(560.0),
                 ),
                 theme::font(c.f(13.0), Weight::Regular),
-                white(0.52),
+                white(0.78),
             );
             let btn = c.r(772.0, 436.0, 112.0, 40.0);
             let r = ui
@@ -1965,13 +2523,33 @@ impl SuishoApp {
         }
 
         if self.search.results.is_empty() {
+            let (line, hint) = match &self.search.completed {
+                Some(query) => (
+                    format!("No results for “{query}”."),
+                    "Check the spelling or try a different search.".to_owned(),
+                ),
+                None if self.search.query.trim().is_empty() => {
+                    ("Search for a song to begin.".to_owned(), String::new())
+                }
+                None => ("Press Enter to search.".to_owned(), String::new()),
+            };
+            let font = theme::font(c.f(15.0), Weight::Regular);
             p.text(
                 c.p(72.0, 404.0),
                 Align2::LEFT_TOP,
-                "Search for a song to begin.",
-                theme::font(c.f(15.0), Weight::Regular),
-                white(0.42),
+                theme::truncate(&p, &line, font.clone(), c.f(760.0)),
+                font,
+                white(0.80),
             );
+            if !hint.is_empty() {
+                p.text(
+                    c.p(72.0, 430.0),
+                    Align2::LEFT_TOP,
+                    hint,
+                    theme::font(c.f(13.0), Weight::Regular),
+                    white(0.72),
+                );
+            }
             return;
         }
 
@@ -1984,7 +2562,7 @@ impl SuishoApp {
                     let gap = 16.0;
                     let card_w = (list.width() - gap) * 0.5;
                     let card_h = c.f(96.0);
-                    let rows = (self.search.results.len() + 1) / 2;
+                    let rows = self.search.results.len().div_ceil(2);
                     for row in 0..rows {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -2024,14 +2602,14 @@ impl SuishoApp {
                 Align2::LEFT_TOP,
                 "No favourites yet.",
                 theme::font(c.f(16.0), Weight::Medium),
-                white(0.55),
+                white(0.72),
             );
             p.text(
                 c.p(72.0, 430.0),
                 Align2::LEFT_TOP,
                 "Play a song and tap the star to keep it here.",
                 theme::font(c.f(14.0), Weight::Regular),
-                white(0.40),
+                white(0.60),
             );
             return;
         }
@@ -2147,7 +2725,7 @@ impl SuishoApp {
                                 text_w,
                             ),
                             theme::font(c.f(12.0), Weight::Regular),
-                            white(0.55),
+                            white(0.72),
                         );
                         if track.duration > 0.0 {
                             p.text(
@@ -2155,7 +2733,7 @@ impl SuishoApp {
                                 Align2::RIGHT_TOP,
                                 fmt_time(track.duration),
                                 theme::font(c.f(11.0), Weight::Medium),
-                                white(0.40),
+                                white(0.80),
                             );
                         }
 
@@ -2297,7 +2875,7 @@ impl SuishoApp {
                 text_w,
             ),
             theme::font(c.f(12.0), Weight::Regular),
-            white(0.46),
+            white(0.72),
         );
         let status_font = theme::font(c.f(10.0), Weight::Medium);
         if loading {
@@ -2319,41 +2897,29 @@ impl SuishoApp {
     }
 
     fn library_player_card(&mut self, ui: &mut Ui, ctx: &egui::Context, c: Canvas, now: f64) {
-        let card = c.r(952.0, 128.0, 416.0, 560.0);
+        let card = c.r(952.0, 128.0, 416.0, 610.0);
         let p = ui.painter().clone();
-        p.rect_filled(card, CornerRadius::same(c.f(28.0) as u8), white(0.055));
-        theme::outline(&p, card, c.f(28.0), white(0.10), c.f(1.0).max(1.0));
+        theme::liquid_glass(&p, card, c.f(28.0));
 
         p.text(
             c.p(984.0, 160.0),
             Align2::LEFT_TOP,
             "N O W   P L A Y I N G",
             theme::font(c.f(10.0), Weight::Semi),
-            white(0.44),
+            white(0.62),
         );
 
         let art = c.r(980.0, 190.0, 360.0, 360.0);
         theme::drop_shadow(&p, art, c.f(18.0), c.f(30.0), c.f(14.0), 0.45);
         self.paint_cover(ui, art, c.f(18.0));
+        // Pointer shortcut only: the “Open player” button below is the single
+        // keyboard and screen-reader stop for this action.
         let art_resp = ui
-            .interact(art, Id::unique("library-cover-open"), Sense::click())
+            .interact(art, Id::unique("library-cover-open"), Sense::CLICK)
             .on_hover_text("Open player");
-        art_resp.widget_info(|| {
-            let label = match &self.track {
-                Some(track) => format!("Open player for {}", track.title),
-                None => "Open player".to_owned(),
-            };
-            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
-        });
-        if art_resp.has_focus() {
-            theme::focus_ring(&p, art, c.f(18.0));
-        }
         if art_resp.hovered() {
-            ui.painter().rect_filled(
-                art,
-                CornerRadius::same(c.f(18.0) as u8),
-                white(0.05),
-            );
+            ui.painter()
+                .rect_filled(art, CornerRadius::same(c.f(18.0) as u8), white(0.05));
         }
         if art_resp.clicked() {
             self.view = View::Player;
@@ -2377,25 +2943,15 @@ impl SuishoApp {
         let title_font = theme::font(c.f(26.0), Weight::Semi);
         let title_hit = c.r(980.0, 568.0, 360.0, 56.0);
         let title_resp = ui
-            .interact(title_hit, Id::unique("library-title-open"), Sense::click())
+            .interact(title_hit, Id::unique("library-title-open"), Sense::CLICK)
             .on_hover_text("Open player");
-        title_resp.widget_info(|| {
-            let label = match &self.track {
-                Some(track) => format!("Open player for {}", track.title),
-                None => "Open player".to_owned(),
-            };
-            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
-        });
-        if title_resp.has_focus() {
-            theme::focus_ring(&p, title_hit, c.f(10.0));
-        }
         p.text(
             c.p(984.0, 574.0),
             Align2::LEFT_TOP,
             theme::truncate(&p, &title, title_font.clone(), c.f(352.0)),
             title_font,
             if idle {
-                white(0.55)
+                white(0.70)
             } else if title_resp.hovered() {
                 white(0.92)
             } else {
@@ -2412,7 +2968,7 @@ impl SuishoApp {
                 c.f(352.0),
             ),
             theme::font(c.f(15.0), Weight::Regular),
-            white(if idle { 0.38 } else { 0.55 }),
+            white(if idle { 0.62 } else { 0.72 }),
         );
         if title_resp.clicked() {
             self.view = View::Player;
@@ -2422,12 +2978,12 @@ impl SuishoApp {
         let play = c.r(984.0, 632.0, 54.0, 54.0);
         let pr = ui
             .interact(play, Id::unique("library-play"), Sense::click())
-            .on_hover_text(if self.playing() { "Pause" } else { "Play" });
+            .on_hover_text(if self.wants_play() { "Pause" } else { "Play" });
         pr.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::Role::Button,
                 true,
-                if self.playing() { "Pause" } else { "Play" },
+                if self.wants_play() { "Pause" } else { "Play" },
             )
         });
         if pr.has_focus() {
@@ -2441,7 +2997,7 @@ impl SuishoApp {
         theme::icon(
             &p,
             Rect::from_center_size(play.center(), Vec2::splat(c.f(26.0))),
-            if self.playing() {
+            if self.wants_play() {
                 Icon::Pause
             } else {
                 Icon::Play
@@ -2478,7 +3034,13 @@ impl SuishoApp {
         let or = ui
             .interact(open, Id::unique("open-player"), Sense::click())
             .on_hover_text("Open the full player");
-        or.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Open player"));
+        or.widget_info(|| {
+            let label = match &self.track {
+                Some(track) => format!("Open player for {} — {}", track.title, track.artist),
+                None => "Open player".to_owned(),
+            };
+            egui::WidgetInfo::labeled(egui::Role::Button, true, label)
+        });
         if or.has_focus() {
             theme::focus_ring(&p, open, c.f(20.0));
         }
@@ -2552,68 +3114,15 @@ impl SuishoApp {
             Align2::LEFT_TOP,
             fmt_time(pos),
             theme::font(c.f(11.0), Weight::Medium),
-            white(0.44),
+            white(0.80),
         );
         p.text(
             c.p(1336.0, 646.0 + 78.0),
             Align2::RIGHT_TOP,
             fmt_time(duration),
             theme::font(c.f(11.0), Weight::Medium),
-            white(0.44),
+            white(0.80),
         );
-    }
-
-    fn library_info_card(&mut self, ui: &mut Ui, c: Canvas, _now: f64) {
-        // Sits below the gap that holds the seek bar and its timings.
-        let card = c.r(952.0, 744.0, 416.0, 84.0);
-        let p = ui.painter().clone();
-        p.rect_filled(card, CornerRadius::same(c.f(24.0) as u8), white(0.045));
-        theme::outline(&p, card, c.f(24.0), white(0.08), c.f(1.0).max(1.0));
-
-        let yt = if !self.ytdlp_checked {
-            "Checking yt-dlp…".to_owned()
-        } else {
-            match &self.ytdlp {
-                Some(v) => format!("yt-dlp {v}"),
-                None => "yt-dlp not found — install it to play audio".to_owned(),
-            }
-        };
-        let yt_ok = self.ytdlp_checked && self.ytdlp.is_some();
-        p.text(
-            c.p(984.0, 758.0),
-            Align2::LEFT_TOP,
-            yt,
-            theme::font(c.f(12.0), Weight::Regular),
-            white(if yt_ok || !self.ytdlp_checked {
-                0.48
-            } else {
-                0.80
-            }),
-        );
-        p.text(
-            c.p(984.0, 784.0),
-            Align2::LEFT_TOP,
-            "Space play · Ctrl K search · L lyrics · Esc back",
-            theme::font(c.f(11.0), Weight::Regular),
-            white(0.36),
-        );
-
-        let gear = c.r(1300.0, 760.0, 40.0, 40.0);
-        if theme::glass_button(
-            ui,
-            gear,
-            Icon::Sliders,
-            "Settings",
-            c.f(20.0),
-            0.10,
-            0.20,
-            false,
-            "info-settings",
-        )
-        .clicked()
-        {
-            self.open_settings();
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -2668,7 +3177,7 @@ impl SuishoApp {
                         "Suisho searches with YouTube Data API v3. Audio plays through yt-dlp; lyrics come from LRCLIB.",
                     )
                     .font(theme::font(12.5, Weight::Regular))
-                    .color(white(0.55)),
+                    .color(white(0.68)),
                 );
                 ui.add_space(8.0);
                 let has_key = self.cfg.key().is_some();
@@ -2679,7 +3188,7 @@ impl SuishoApp {
                         "API key"
                     })
                     .font(theme::font(11.0, Weight::Semi))
-                    .color(white(0.50)),
+                    .color(white(0.62)),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.key_input)
@@ -2749,7 +3258,7 @@ impl SuishoApp {
                             ui.label(
                                 RichText::new("Key removed.")
                                     .font(theme::font(12.0, Weight::Regular))
-                                    .color(white(0.55)),
+                                    .color(white(0.68)),
                             );
                             if ui
                                 .button(RichText::new("Undo").font(theme::font(12.0, Weight::Medium)))
@@ -2780,7 +3289,7 @@ impl SuishoApp {
                     ui.label(
                         RichText::new("Checking yt-dlp…")
                             .font(theme::font(12.5, Weight::Regular))
-                            .color(white(0.55)),
+                            .color(white(0.68)),
                     );
                 } else {
                     match &self.ytdlp {
@@ -2813,7 +3322,7 @@ impl SuishoApp {
                 ui.label(
                     RichText::new(format!("Cache: {}", config::cache_dir().display()))
                         .font(theme::font(11.0, Weight::Regular))
-                        .color(white(0.38)),
+                        .color(white(0.62)),
                 );
                 ui.add_space(6.0);
                 ui.separator();
@@ -2821,7 +3330,7 @@ impl SuishoApp {
                 ui.label(
                     RichText::new("Suisho 0.1 · Music, clearly.")
                         .font(theme::font(11.0, Weight::Regular))
-                        .color(white(0.34)),
+                        .color(white(0.62)),
                 );
             });
 
@@ -2831,7 +3340,9 @@ impl SuishoApp {
     }
 
     fn draw_splash(&self, p: &egui::Painter, t: f64, screen: Rect) {
-        fn ease_out(x: f32) -> f32 { 1.0 - (1.0 - x).powi(3) }
+        fn ease_out(x: f32) -> f32 {
+            1.0 - (1.0 - x).powi(3)
+        }
         fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
             let t = t.clamp(0.0, 1.0);
             Color32::from_rgb(
@@ -2843,7 +3354,11 @@ impl SuishoApp {
         let fade_out = ((1.5 - t) / 0.1).clamp(0.0, 1.0) as f32;
         let alpha = fade_out;
         // Soft near-black background.
-        p.rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x16, (255.0 * fade_out) as u8));
+        p.rect_filled(
+            screen,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(0x0B, 0x10, 0x16, (255.0 * fade_out) as u8),
+        );
 
         let cx = screen.center().x;
         let cy = screen.center().y - 20.0;
@@ -2866,26 +3381,60 @@ impl SuishoApp {
             } else {
                 0.0
             };
-            let inset = if dy > 0.0 { cr - (cr * cr - dy * dy).max(0.0).sqrt() } else { 0.0 };
+            let inset = if dy > 0.0 {
+                cr - (cr * cr - dy * dy).max(0.0).sqrt()
+            } else {
+                0.0
+            };
             let x0 = r.left() + inset;
             let x1 = r.right() - inset;
-            if x1 <= x0 { continue; }
-            let c0 = mix_color(Color32::from_rgb(0x7F, 0xE7, 0xF2), Color32::from_rgb(0x3B, 0x82, 0xF6), f0);
+            if x1 <= x0 {
+                continue;
+            }
+            let c0 = mix_color(
+                Color32::from_rgb(0x7F, 0xE7, 0xF2),
+                Color32::from_rgb(0x3B, 0x82, 0xF6),
+                f0,
+            );
             let c1 = mix_color(c0, Color32::from_rgb(0x31, 0x2E, 0x81), f0 * 0.65);
-            let c2 = mix_color(Color32::from_rgb(0x7F, 0xE7, 0xF2), Color32::from_rgb(0x3B, 0x82, 0xF6), f1);
+            let c2 = mix_color(
+                Color32::from_rgb(0x7F, 0xE7, 0xF2),
+                Color32::from_rgb(0x3B, 0x82, 0xF6),
+                f1,
+            );
             let c3 = mix_color(c2, Color32::from_rgb(0x31, 0x2E, 0x81), f1 * 0.65);
             let mut mesh = Mesh::default();
             let rr = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
-            mesh.colored_vertex(rr.left_top(), Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (255.0 * alpha) as u8));
-            mesh.colored_vertex(rr.right_top(), Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (190.0 * alpha) as u8));
-            mesh.colored_vertex(rr.right_bottom(), Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (190.0 * alpha) as u8));
-            mesh.colored_vertex(rr.left_bottom(), Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (255.0 * alpha) as u8));
+            mesh.colored_vertex(
+                rr.left_top(),
+                Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (255.0 * alpha) as u8),
+            );
+            mesh.colored_vertex(
+                rr.right_top(),
+                Color32::from_rgba_unmultiplied(c1.r(), c1.g(), c1.b(), (190.0 * alpha) as u8),
+            );
+            mesh.colored_vertex(
+                rr.right_bottom(),
+                Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (190.0 * alpha) as u8),
+            );
+            mesh.colored_vertex(
+                rr.left_bottom(),
+                Color32::from_rgba_unmultiplied(c3.r(), c3.g(), c3.b(), (255.0 * alpha) as u8),
+            );
             mesh.add_triangle(0, 1, 2);
             mesh.add_triangle(0, 2, 3);
             p.add(Shape::mesh(mesh));
         }
         // Icon border.
-        p.rect_stroke(r, CornerRadius::same(cr as u8), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(28.0*alpha) as u8)), egui::StrokeKind::Inside);
+        p.rect_stroke(
+            r,
+            CornerRadius::same(cr as u8),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * alpha) as u8),
+            ),
+            egui::StrokeKind::Inside,
+        );
 
         // Crystal facets (elongated hexagon) assembling.
         let assemble = ease_out((((t - 0.0) / 0.8).clamp(0.0, 1.0)) as f32);
@@ -2911,26 +3460,67 @@ impl SuishoApp {
         ];
         for (pts, a) in facets.iter().take(6) {
             let mut mesh = Mesh::default();
-            let col = Color32::from_rgba_unmultiplied(255, 255, 255, (a * 255.0 * facet_alpha) as u8);
-            for pt in pts { mesh.colored_vertex(*pt, col); }
-            for i in 2..pts.len() { mesh.add_triangle(0, (i - 1) as u32, i as u32); }
+            let col =
+                Color32::from_rgba_unmultiplied(255, 255, 255, (a * 255.0 * facet_alpha) as u8);
+            for pt in pts {
+                mesh.colored_vertex(*pt, col);
+            }
+            for i in 2..pts.len() {
+                mesh.add_triangle(0, (i - 1) as u32, i as u32);
+            }
             p.add(Shape::mesh(mesh));
         }
         // Crystal outline.
         let outline = vec![top, upper_r, mid_r, bottom, mid_l, upper_l, top];
-        p.add(Shape::line(outline, Stroke::new(1.2, Color32::from_rgba_unmultiplied(255,255,255,(120.0*facet_alpha) as u8))));
-        p.line_segment([top, bottom], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(70.0*facet_alpha) as u8)));
-        p.line_segment([upper_l, upper_r], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(70.0*facet_alpha) as u8)));
-        p.line_segment([upper_l, center_bot], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(50.0*facet_alpha) as u8)));
-        p.line_segment([upper_r, center_bot], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255,255,255,(50.0*facet_alpha) as u8)));
+        p.add(Shape::line(
+            outline,
+            Stroke::new(
+                1.2,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (120.0 * facet_alpha) as u8),
+            ),
+        ));
+        p.line_segment(
+            [top, bottom],
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (70.0 * facet_alpha) as u8),
+            ),
+        );
+        p.line_segment(
+            [upper_l, upper_r],
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (70.0 * facet_alpha) as u8),
+            ),
+        );
+        p.line_segment(
+            [upper_l, center_bot],
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (50.0 * facet_alpha) as u8),
+            ),
+        );
+        p.line_segment(
+            [upper_r, center_bot],
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (50.0 * facet_alpha) as u8),
+            ),
+        );
 
         // Diagonal light glint sweep (0.6–1.1s).
         let gl = (((t - 0.6) / 0.5).clamp(0.0, 1.0)) as f32;
         if gl > 0.0 && gl < 1.0 {
             let gx = r.left() + r.width() * (gl * 1.4 - 0.2);
-            let glint = Rect::from_center_size(Pos2::new(gx, cy - 18.0), Vec2::new(26.0, icon * 1.2));
+            let glint =
+                Rect::from_center_size(Pos2::new(gx, cy - 18.0), Vec2::new(26.0, icon * 1.2));
             let mut mesh = Mesh::default();
-            let c = Color32::from_rgba_unmultiplied(255,255,255,(55.0*alpha*(1.0-(gl-0.5).abs()*1.6).max(0.0)) as u8);
+            let c = Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                (55.0 * alpha * (1.0 - (gl - 0.5).abs() * 1.6).max(0.0)) as u8,
+            );
             let tcol = Color32::TRANSPARENT;
             mesh.colored_vertex(glint.left_top(), tcol);
             mesh.colored_vertex(glint.center_top(), c);
@@ -2938,15 +3528,23 @@ impl SuishoApp {
             mesh.colored_vertex(glint.right_bottom(), tcol);
             mesh.colored_vertex(glint.center_bottom(), c);
             mesh.colored_vertex(glint.left_bottom(), tcol);
-            mesh.add_triangle(0,1,4); mesh.add_triangle(0,4,5); mesh.add_triangle(1,2,3); mesh.add_triangle(1,3,4);
-            p.add(Shape::mesh(mesh));
+            mesh.add_triangle(0, 1, 4);
+            mesh.add_triangle(0, 4, 5);
+            mesh.add_triangle(1, 2, 3);
+            mesh.add_triangle(1, 3, 4);
+            // The band is taller than the icon at the sweep midpoint and can
+            // overhang the sides near the ends. Keep it on the icon only.
+            p.with_clip_rect(r).add(Shape::mesh(mesh));
         }
 
         // Subtle shadow/glow settle (0.9–1.4s).
         let settle = (((t - 0.9) / 0.5).clamp(0.0, 1.0)) as f32;
         if settle > 0.0 {
             p.rect_filled(
-                Rect::from_center_size(Pos2::new(cx, r.bottom() + 18.0), Vec2::new(icon * 0.9, 18.0)),
+                Rect::from_center_size(
+                    Pos2::new(cx, r.bottom() + 18.0),
+                    Vec2::new(icon * 0.9, 18.0),
+                ),
                 CornerRadius::same(20),
                 Color32::from_rgba_unmultiplied(40, 120, 255, (18.0 * settle * alpha) as u8),
             );
@@ -2956,16 +3554,132 @@ impl SuishoApp {
         let text_t = (((t - 0.9) / 0.4).clamp(0.0, 1.0)) as f32;
         if text_t > 0.0 {
             let blur = (1.0 - text_t) * 2.0;
-            let col = Color32::from_rgba_unmultiplied(245, 248, 255, (220.0 * text_t * alpha) as u8);
+            let col =
+                Color32::from_rgba_unmultiplied(245, 248, 255, (220.0 * text_t * alpha) as u8);
             let pos = Pos2::new(cx, r.bottom() + 54.0);
             // Blur approximation: draw faint offset copies.
             if blur > 0.05 {
-                let bcol = Color32::from_rgba_unmultiplied(245, 248, 255, (60.0 * text_t * alpha) as u8);
-                for off in [Vec2::new(-blur,0.0), Vec2::new(blur,0.0), Vec2::new(0.0,-blur), Vec2::new(0.0,blur)] {
-                    p.text(pos + off, Align2::CENTER_CENTER, "Suisho", FontId::proportional(30.0), bcol);
+                let bcol =
+                    Color32::from_rgba_unmultiplied(245, 248, 255, (60.0 * text_t * alpha) as u8);
+                for off in [
+                    Vec2::new(-blur, 0.0),
+                    Vec2::new(blur, 0.0),
+                    Vec2::new(0.0, -blur),
+                    Vec2::new(0.0, blur),
+                ] {
+                    p.text(
+                        pos + off,
+                        Align2::CENTER_CENTER,
+                        "Suishō",
+                        FontId::proportional(30.0),
+                        bcol,
+                    );
                 }
             }
-            p.text(pos, Align2::CENTER_CENTER, "Suisho", FontId::proportional(30.0), col);
+            p.text(
+                pos,
+                Align2::CENTER_CENTER,
+                "Suishō",
+                FontId::proportional(30.0),
+                col,
+            );
+        }
+    }
+
+    /// A retry request for a failure that happened before playback committed
+    /// (for example a failed download or an audio device that would not open).
+    /// Neither established that the saved offset was unusable, so keep it: a
+    /// successful retry should resume where the session left off. A resume seek
+    /// that actually failed uses `retry_from` instead, which falls back to zero.
+    fn failure_retry(&self) -> Option<PlayRequest> {
+        self.last_play.clone()
+    }
+
+    /// Build a retry from a specific request, overriding resume position/intent.
+    fn retry_from(req: &PlayRequest, position: f64, should_play: bool) -> Option<PlayRequest> {
+        let mut req = req.clone();
+        req.resume = Some((position, should_play));
+        Some(req)
+    }
+
+    fn retry_play(&mut self, ctx: &egui::Context) {
+        if self.loading.is_some() {
+            return;
+        }
+        if let Some(failure) = self.playback_error.take() {
+            if let Some(req) = failure.retry {
+                self.dispatch_play(
+                    ctx,
+                    req.id,
+                    req.raw_title,
+                    req.channel,
+                    req.known,
+                    req.resume,
+                );
+            }
+        }
+    }
+
+    /// A playback failure is not a transient message: it stays until the user
+    /// retries the same request or dismisses it.
+    fn playback_error_ui(&mut self, ctx: &egui::Context) {
+        let Some(failure) = self.playback_error.clone() else {
+            return;
+        };
+        let mut retry = false;
+        let mut dismiss = false;
+        // Top-centre banner: clear of the transport row, the seek bar, and the
+        // window controls, so it never covers a control it is reporting on.
+        egui::Area::new(Id::unique("playback-error"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 52.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme::PANEL)
+                    .stroke(Stroke::new(1.0, white(0.18)))
+                    .corner_radius(14)
+                    .inner_margin(Margin::symmetric(18, 13))
+                    .show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        ui.label(
+                            RichText::new("Playback failed")
+                                .font(theme::font(13.0, Weight::Semi))
+                                .color(theme::WHITE),
+                        );
+                        ui.label(
+                            RichText::new(&failure.message)
+                                .font(theme::font(12.0, Weight::Regular))
+                                .color(white(0.72)),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if failure.retry.is_some()
+                                && ui
+                                    .button(
+                                        RichText::new("Try again")
+                                            .font(theme::font(12.0, Weight::Semi)),
+                                    )
+                                    .clicked()
+                            {
+                                retry = true;
+                            }
+                            if ui
+                                .button(
+                                    RichText::new("Dismiss")
+                                        .font(theme::font(12.0, Weight::Medium)),
+                                )
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        if retry {
+            self.retry_play(ctx);
+        }
+        if dismiss {
+            self.playback_error = None;
         }
     }
 
@@ -3009,9 +3723,13 @@ impl eframe::App for SuishoApp {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
 
-        let splash_start = *self.splash_start.get_or_insert_with(std::time::Instant::now);
+        let splash_start = *self
+            .splash_start
+            .get_or_insert_with(std::time::Instant::now);
         let splash_t = splash_start.elapsed().as_secs_f64();
-        if splash_t < 1.6 {
+        // The splash is fully transparent at 1.5 s; stop gating the normal UI
+        // at the same time so no frame paints neither.
+        if splash_t < 1.5 {
             let screen = ctx.input(|i| i.viewport_rect());
             #[allow(deprecated)]
             let splash_area_id = egui::Id::new("suisho_splash_area");
@@ -3042,35 +3760,113 @@ impl eframe::App for SuishoApp {
             let finished_id = self.track.as_ref().map(|t| t.id.clone());
             // Freeze fallback clock so position doesn't drift while handling end-of-track.
             if self.clock_started.is_some() {
-                self.clock_base = self.confirmed_position();
+                self.clock_base = self.end_position();
                 self.clock_started = None;
             }
             if let Some(err) = self.audio.stream_error() {
                 // A network failure mid-stream can look like EOF to the decoder.
                 // Surface it instead of silently skipping the rest of the track.
                 if self.auto_advance_blocked_id.as_ref() != finished_id.as_ref() {
-                    self.auto_advance_blocked_id = finished_id;
-                    let final_pos = self.confirmed_position();
+                    self.auto_advance_blocked_id = finished_id.clone();
+                    let final_pos = self.end_position();
                     self.audio.stop();
+                    self.invalidate_seek();
+                    self.seek_pending = false;
+                    self.queued_seek = None;
+                    self.active_seek_target = None;
+                    self.resume_seek = None;
+                    self.seek_hint = 0.0;
+                    self.drag_preview = None;
                     self.clock_base = final_pos;
                     self.clock_started = None;
-                    self.toast(format!("Playback interrupted: {err}"), now);
+                    self.seek_fallback = final_pos;
+                    self.seek_failed_target = None;
+                    // A replacement request may have failed on this same frame
+                    // (poll ran just before this handler). Its banner and retry
+                    // must win; stopping the finished stream above is enough.
+                    // Any failure already on screen is newer than this stream
+                    // ending, even when both requests target the same track.
+                    if self.playback_error.is_none() {
+                        let retry = self.track.as_ref().map(|t| PlayRequest {
+                            id: t.id.clone(),
+                            raw_title: String::new(),
+                            channel: t.artist.clone(),
+                            known: Some(t.saved()),
+                            resume: Some((final_pos, true)),
+                        });
+                        self.playback_error = Some(PlaybackFailure {
+                            message: format!("Playback interrupted: {err}"),
+                            retry,
+                            seek_failure: false,
+                        });
+                    }
                 }
-            } else if self.repeat {
+            } else if self.loading.is_some() {
+                // An explicit request is loading; leave the finished track
+                // unmarked so a failed request can still fall through to the
+                // queue instead of silently dropping the transition.
+            } else if self.playback_error.is_some() {
+                // A failed explicit request stays on screen until retried or
+                // dismissed. Starting the next track here would call
+                // `dispatch_play`, clearing the banner before it was ever seen.
+            } else if self.repeat && self.auto_advance_blocked_id.as_ref() != finished_id.as_ref() {
                 // A stream has no file to replay; re-open it. Cached files are
                 // replayed in place.
                 if self.audio.is_streaming() {
                     if let Some(track) = self.track.as_ref().map(|t| t.saved()) {
+                        // `dispatch_play` clears the guard for explicit
+                        // requests; restore it around this automatic reopen so
+                        // a failed load is shown once instead of retried every
+                        // frame. A successful load clears it in `Msg::Track`.
+                        self.auto_advance_blocked_id = finished_id.clone();
                         self.play_saved(track, None, &ctx);
+                        self.auto_advance_blocked_id = finished_id.clone();
                     }
                 } else {
                     match self.audio.replay() {
                         Ok(()) => {
+                            // `replay` installs a fresh player at zero; a seek
+                            // still running on the old one must not write into
+                            // the new playback state.
+                            self.invalidate_seek();
+                            self.seek_pending = false;
+                            self.seek_failed_target = None;
+                            self.queued_seek = None;
+                            self.active_seek_target = None;
+                            self.resume_seek = None;
                             self.clock_base = 0.0;
                             self.clock_started = Some(std::time::Instant::now());
                             self.seek_hint = 0.0;
+                            self.seek_fallback = 0.0;
                         }
-                        Err(e) => self.toast(format!("Audio error: {e}"), now),
+                        Err(e) => {
+                            // The finished player cannot be re-opened; stop it
+                            // so the next frame does not retry the same failed
+                            // replay and replace the banner over and over.
+                            self.audio.stop();
+                            self.invalidate_seek();
+                            self.seek_pending = false;
+                            self.queued_seek = None;
+                            self.active_seek_target = None;
+                            self.resume_seek = None;
+                            self.clock_base = 0.0;
+                            self.clock_started = None;
+                            self.seek_hint = 0.0;
+                            self.seek_fallback = 0.0;
+                            self.seek_failed_target = None;
+                            let retry = self.track.as_ref().map(|t| PlayRequest {
+                                id: t.id.clone(),
+                                raw_title: String::new(),
+                                channel: t.artist.clone(),
+                                known: Some(t.saved()),
+                                resume: Some((0.0, true)),
+                            });
+                            self.playback_error = Some(PlaybackFailure {
+                                message: format!("Audio error: {e}"),
+                                retry,
+                                seek_failure: false,
+                            });
+                        }
                     }
                 }
             } else if self.auto_advance_blocked_id.as_ref() == finished_id.as_ref() {
@@ -3079,14 +3875,25 @@ impl eframe::App for SuishoApp {
             } else if let Some(v) = self.next_video() {
                 let from = finished_id.clone();
                 // Mark as handled before attempting; if resolution fails, PlayError
-                // must not trigger an endless retry loop.
-                self.auto_advance_blocked_id = from;
+                // must not trigger an endless retry loop. `dispatch_play` clears
+                // the guard for explicit requests, so restore it for this
+                // automatic one; a successful load clears it again.
+                self.auto_advance_blocked_id = from.clone();
                 self.start_play(v, &ctx);
+                self.auto_advance_blocked_id = from;
             } else {
-                let final_pos = self.confirmed_position();
+                let final_pos = self.end_position();
                 self.audio.stop();
+                self.invalidate_seek();
+                self.seek_pending = false;
+                self.queued_seek = None;
+                self.active_seek_target = None;
+                self.resume_seek = None;
+                self.seek_hint = 0.0;
                 self.clock_base = final_pos;
                 self.clock_started = None;
+                self.seek_fallback = final_pos;
+                self.seek_failed_target = None;
             }
         }
 
@@ -3133,6 +3940,7 @@ impl eframe::App for SuishoApp {
 
         self.settings_ui(&ctx, now);
         self.toast_ui(&ctx, now);
+        self.playback_error_ui(&ctx);
 
         // 20 fps while audio plays (the lyric line follows the clock), slower
         // when only a download is progressing, and near-idle otherwise: a
@@ -3153,8 +3961,9 @@ impl eframe::App for SuishoApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Persist exactly where the user left off, even if the periodic save
         // has not fired yet. Don't overwrite a saved session that was never
-        // restored (e.g. the app was closed during the startup splash).
-        if self.restore_pending.is_none() {
+        // restored (e.g. the app was closed during the startup splash) or is
+        // still loading behind a placeholder track.
+        if self.restore_pending.is_none() && !self.restore_in_flight {
             self.save_last();
         }
     }

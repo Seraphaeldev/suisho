@@ -23,6 +23,12 @@ pub const TRAFFIC_YELLOW: Color32 = Color32::from_rgb(0xFF, 0xBD, 0x2E);
 pub const TRAFFIC_GREEN: Color32 = Color32::from_rgb(0x29, 0xC7, 0x40);
 pub const DANGER: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x63);
 
+/// Opaque backing for small text that sits over the blurred artwork.
+///
+/// A translucent card lets a bright cover through and drops 11 px labels below
+/// AA contrast. Panels that carry secondary copy use this instead.
+pub const PANEL: Color32 = Color32::from_rgb(0x0E, 0x14, 0x1E);
+
 /// White with a 0–1 opacity.
 pub fn white(a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * a.clamp(0.0, 1.0)) as u8)
@@ -155,6 +161,53 @@ pub fn outline(painter: &Painter, rect: Rect, radius: f32, color: Color32, width
     );
 }
 
+/// A liquid-glass panel: translucent dark backing with a soft top sheen and a
+/// rim highlight. The backing stays dark enough to keep text readable over the
+/// blurred artwork.
+pub fn liquid_glass(painter: &Painter, rect: Rect, radius: f32) {
+    if !rect.is_positive() {
+        return;
+    }
+    let r = CornerRadius::same(radius as u8);
+    // Dark translucent base so the backdrop bleeds through but copy stays legible.
+    painter.rect_filled(
+        rect,
+        r,
+        Color32::from_rgba_unmultiplied(0x12, 0x18, 0x22, 0x96),
+    );
+    // Glass body: a faint white tint over the whole surface.
+    painter.rect_filled(
+        rect,
+        r,
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x08),
+    );
+    // Top sheen band to suggest curved glass.
+    let sheen = Rect::from_min_max(
+        rect.left_top(),
+        Pos2::new(rect.right(), rect.top() + rect.height() * 0.38),
+    );
+    painter.rect_filled(
+        sheen,
+        CornerRadius {
+            nw: r.nw,
+            ne: r.ne,
+            sw: 0,
+            se: 0,
+        },
+        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x07),
+    );
+    // Rim: soft border plus a brighter top catch.
+    outline(painter, rect, radius, white(0.18), 1.0);
+    let top = rect.shrink2(Vec2::new(radius.max(10.0), 0.0));
+    line(
+        painter,
+        Pos2::new(top.left(), rect.top() + 1.0),
+        Pos2::new(top.right(), rect.top() + 1.0),
+        white(0.34),
+        1.0,
+    );
+}
+
 /// Soft drop shadow for the cover: stacked rounded rectangles fading out.
 pub fn drop_shadow(painter: &Painter, rect: Rect, radius: f32, blur: f32, dy: f32, alpha: f32) {
     let steps = 12;
@@ -246,10 +299,12 @@ pub fn icon(painter: &Painter, rect: Rect, kind: Icon, color: Color32, width: f3
             }
         }
         Icon::Prev | Icon::Next => {
-            let dir = if kind == Icon::Prev { 1.0 } else { -1.0 };
+            let dir: f32 = if kind == Icon::Prev { 1.0 } else { -1.0 };
             // bar on the side the triangle points away from
+            let x0 = 12.0 - 6.0 * dir;
+            let x1 = 12.0 - 4.4 * dir;
             painter.rect_filled(
-                Rect::from_min_max(p(12.0 - 6.0 * dir, 6.0), p(12.0 - 4.4 * dir, 18.0)),
+                Rect::from_min_max(p(x0.min(x1), 6.0), p(x0.max(x1), 18.0)),
                 CornerRadius::same((s * 0.4) as u8),
                 color,
             );
